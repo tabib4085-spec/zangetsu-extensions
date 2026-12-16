@@ -1,0 +1,122 @@
+name: Build and publish Zangetsu Extensions
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout distribution repo (workflow + publish script)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: dist
+
+      - name: Checkout extension source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: tabib4085-spec/zangetsu-extensions
+          ref: main
+          path: src
+
+      - name: Set up Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          java-version: 25
+          distribution: temurin
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          gradle-version: "9.7.1"
+
+      - name: Prepare signing key (optional; debug signing without it)
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          if [ -n "$SIGNING_KEY" ]; then
+            echo "$SIGNING_KEY" | base64 -d > src/signingkey.jks
+            chmod 600 src/signingkey.jks
+            echo "release signing key present"
+          else
+            echo "no SIGNING_KEY secret; extensions will be debug-signed"
+          fi
+
+      - name: Build starter pack (must pass)
+        working-directory: src
+        env:
+          ALIAS: ${{ secrets.ALIAS }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: >
+          gradle
+          :src:en:anikoto:assembleRelease
+          :src:en:animepahe:assembleRelease
+          :src:all:anizone:assembleRelease
+          :src:all:animeonsen:assembleRelease
+          :src:en:kotokai:assembleRelease
+          --stacktrace
+
+      - name: Build ANV (custom, optional)
+        id: anv
+        continue-on-error: true
+        working-directory: src
+        env:
+          ALIAS: ${{ secrets.ALIAS }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: gradle :src:en:anv:assembleRelease --stacktrace
+
+      - name: Build MovieBox (custom, optional)
+        id: moviebox
+        continue-on-error: true
+        working-directory: src
+        env:
+          ALIAS: ${{ secrets.ALIAS }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: gradle :src:en:moviebox:assembleRelease --stacktrace
+
+      - name: Report custom build outcomes
+        run: |
+          echo "ANV build: ${{ steps.anv.outcome }}"
+          echo "MovieBox build: ${{ steps.moviebox.outcome }}"
+
+      - name: Checkout repo branch (create if missing)
+        run: |
+          git clone --depth 1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" repo-branch
+          cd repo-branch
+          if git ls-remote --exit-code --heads origin repo >/dev/null 2>&1; then
+            git fetch --depth 1 origin repo
+            git checkout -B repo FETCH_HEAD
+          else
+            git checkout --orphan repo
+            git rm -rf . >/dev/null 2>&1 || true
+          fi
+
+      - name: Publish index and APKs
+        run: |
+          pip install --quiet pillow
+          python3 dist/.github/scripts/publish.py src repo-branch
+          cd repo-branch
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "no changes to publish"
+          else
+            git commit -m "Publish Zangetsu Extensions index"
+            git push origin repo
+          fi
