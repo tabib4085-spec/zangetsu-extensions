@@ -601,11 +601,11 @@ abstract class Anv :
                 this@toSAnime.description?.takeIf { it.isNotBlank() }?.let { append(it.trim()) }
                 val extras =
                     buildList {
-                        score?.let { add("**Score:** ${it / 10.0}") }
-                        format?.let { add("**Format:** $it") }
-                        year?.let { add("**Year:** $it") }
-                        episodes?.let { add("**Episodes:** $it") }
-                        malId?.let { add("[MAL](https://myanimelist.net/anime/$it)") }
+                        score?.let { add("Score: ${it / 10.0}") }
+                        format?.let { add("Format: $it") }
+                        year?.let { add("Year: $it") }
+                        episodes?.let { add("Episodes: $it") }
+                        malId?.let { add("MAL: https://myanimelist.net/anime/$it") }
                     }
                 if (extras.isNotEmpty()) {
                     if (isNotEmpty()) append("\n\n")
