@@ -1,3 +1,5 @@
+@file:OptIn(AnimiruOnly::class)
+
 package eu.kanade.tachiyomi.animeextension.en.anv
 
 import eu.kanade.tachiyomi.animeextension.en.anv.dto.AnimeDto
@@ -14,6 +16,7 @@ import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Track
 import eu.kanade.tachiyomi.animesource.model.Video
+import keiyoushi.annotation.AnimiruOnly
 import keiyoushi.annotation.Source
 import keiyoushi.network.get
 import keiyoushi.source.AniSource
