@@ -655,24 +655,14 @@ abstract class Anv :
         private const val PREF_SERVER_KEY = "pref_preferred_server"
         private const val PREF_QUALITY_KEY = "pref_preferred_quality"
         private const val PREF_SUBTITLE_KEY = "pref_preferred_subtitle"
-        /**
-         * anv.to disguises HLS segments as image/text files (file.png,
-         * file.jpg, file.html, ...; Orange is all .png). ffmpeg's HLS
-         * demuxer rejects those extensions, so mpv reports "Source has
-         * no video" even though the segments are real MPEG-TS. Verified
-         * 2026-12-17 with ffprobe: without these options the playlist
-         * fails, with them h264+aac tracks appear.
-         */
-        private val STREAM_MPV_ARGS =
-            listOf(
-                "demuxer-lavf-o" to
-                    "extension_picky=0,allowed_segment_extensions=ALL",
-            )
-        private val STREAM_FFMPEG_ARGS =
-            listOf(
-                "extension_picky" to "0",
-                "allowed_segment_extensions" to "ALL",
-            )
+        // anv.to disguises HLS segments as image/text files (file.png,
+        // file.jpg, file.html, ...; Orange is all .png). ffmpeg's HLS
+        // demuxer rejects those extensions, so mpv reports "Source has
+        // no video" even though the segments are real MPEG-TS. Verified
+        // 2026-12-17 with ffprobe: without these options the playlist
+        // fails, with them h264+aac tracks appear.
+        private val STREAM_MPV_ARGS = listOf("demuxer-lavf-o" to "extension_picky=0,allowed_segment_extensions=ALL")
+        private val STREAM_FFMPEG_ARGS = listOf("extension_picky" to "0", "allowed_segment_extensions" to "ALL")
         private val EPISODE_SUFFIX_REGEX = Regex("""^(.+)-episode-(\d+)$""")
         private val LABEL_KEYS =
             listOf(

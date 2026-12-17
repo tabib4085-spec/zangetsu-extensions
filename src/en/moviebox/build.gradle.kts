@@ -6,7 +6,7 @@ plugins {
 
 yuzono {
     name = "MovieBox"
-    versionCode = 1
+    versionCode = 2
     // Full catalog includes adult-animation rows, so not SAFE.
     contentWarning = ContentWarning.MIXED
     libVersion = "16"

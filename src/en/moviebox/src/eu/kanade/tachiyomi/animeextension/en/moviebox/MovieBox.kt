@@ -80,14 +80,25 @@ abstract class MovieBox : AniSource() {
 
     @Volatile
     private var guestToken: String? = null
+
+    @Volatile
+    private var guestTokenAt: Long = 0L
     private val tokenMutex = Mutex()
 
+    // The guest JWT's `ext` claim is only ~5 minutes after `iat`
+    // (verified 2026-12-17); after that the BFF answers search with
+    // HTTP 400 "invalid token" while catalog calls may still work.
+    // Refresh proactively instead of waiting for the 400.
+    private fun cachedToken(): String? =
+        guestToken?.takeIf { System.currentTimeMillis() - guestTokenAt < TOKEN_TTL_MS }
+
     private suspend fun token(forceRefresh: Boolean = false): String? {
-        if (!forceRefresh) guestToken?.let { return it }
+        if (!forceRefresh) cachedToken()?.let { return it }
         return tokenMutex.withLock {
-            if (!forceRefresh) guestToken?.let { return@withLock it }
+            if (!forceRefresh) cachedToken()?.let { return@withLock it }
             val harvested = harvestToken()
             guestToken = harvested
+            guestTokenAt = System.currentTimeMillis()
             harvested
         }
     }
@@ -96,8 +107,9 @@ abstract class MovieBox : AniSource() {
         val builder =
             Request
                 .Builder()
-                .url("$apiBase/home?host=$host")
+                .url("$apiBase/home?host=$host&_t=${System.currentTimeMillis()}")
                 .header("Referer", "$baseUrl/")
+                .header("Cache-Control", "no-cache")
         headers["User-Agent"]?.let { builder.header("User-Agent", it) }
         runCatching {
             client.newCall(builder.build()).execute().use { response ->
@@ -164,9 +176,12 @@ abstract class MovieBox : AniSource() {
         }
 
         var raw = attempt(token())
-        if (isAuthFailure(raw)) {
+        var retries = 0
+        while (isAuthFailure(raw) && retries < 3) {
             guestToken = null
+            guestTokenAt = 0L
             raw = attempt(token(forceRefresh = true))
+            retries++
         }
         if (raw.code == 429) throw IOException("MovieBox rate limit (429), try again later")
         if (raw.code !in 200..299) throw IOException("MovieBox API HTTP ${raw.code}")
@@ -716,5 +731,6 @@ abstract class MovieBox : AniSource() {
 
     companion object {
         private const val PAGE_SIZE = 24
+        private const val TOKEN_TTL_MS = 240_000L
     }
 }
