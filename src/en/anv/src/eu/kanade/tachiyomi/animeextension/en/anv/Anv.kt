@@ -655,6 +655,7 @@ abstract class Anv :
         private const val PREF_SERVER_KEY = "pref_preferred_server"
         private const val PREF_QUALITY_KEY = "pref_preferred_quality"
         private const val PREF_SUBTITLE_KEY = "pref_preferred_subtitle"
+
         // anv.to disguises HLS segments as image/text files (file.png,
         // file.jpg, file.html, ...; Orange is all .png). ffmpeg's HLS
         // demuxer rejects those extensions, so mpv reports "Source has

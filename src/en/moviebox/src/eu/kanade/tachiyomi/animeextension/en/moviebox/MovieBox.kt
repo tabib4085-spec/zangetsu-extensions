@@ -89,8 +89,7 @@ abstract class MovieBox : AniSource() {
     // (verified 2026-12-17); after that the BFF answers search with
     // HTTP 400 "invalid token" while catalog calls may still work.
     // Refresh proactively instead of waiting for the 400.
-    private fun cachedToken(): String? =
-        guestToken?.takeIf { System.currentTimeMillis() - guestTokenAt < TOKEN_TTL_MS }
+    private fun cachedToken(): String? = guestToken?.takeIf { System.currentTimeMillis() - guestTokenAt < TOKEN_TTL_MS }
 
     private suspend fun token(forceRefresh: Boolean = false): String? {
         if (!forceRefresh) cachedToken()?.let { return it }
