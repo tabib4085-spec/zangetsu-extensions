@@ -52,7 +52,6 @@ import java.io.IOException
  */
 @Source
 abstract class MovieBox : AniSource() {
-
     override val supportsLatest = true
 
     private val apiBase = "https://h5-api.aoneroom.com/wefeed-h5api-bff"
@@ -61,7 +60,8 @@ abstract class MovieBox : AniSource() {
     private val host: String
         get() = runCatching { baseUrl.toHttpUrl().host }.getOrDefault("themoviebox.xyz")
 
-    override fun headersBuilder() = Headers.Builder()
+    override fun headersBuilder() = Headers
+        .Builder()
         .add("Accept", "application/json")
         .add("Accept-Language", "en-US,en;q=0.9")
         .add("Referer", "$baseUrl/")
@@ -93,9 +93,11 @@ abstract class MovieBox : AniSource() {
     }
 
     private suspend fun harvestToken(): String? = withContext(Dispatchers.IO) {
-        val builder = Request.Builder()
-            .url("$apiBase/home?host=$host")
-            .header("Referer", "$baseUrl/")
+        val builder =
+            Request
+                .Builder()
+                .url("$apiBase/home?host=$host")
+                .header("Referer", "$baseUrl/")
         headers["User-Agent"]?.let { builder.header("User-Agent", it) }
         runCatching {
             client.newCall(builder.build()).execute().use { response ->
@@ -105,7 +107,8 @@ abstract class MovieBox : AniSource() {
                         Json.parseToJsonElement(xUser).jsonObject.str("token")
                     }.getOrNull()?.let { return@use it }
                 }
-                response.headers("Set-Cookie")
+                response
+                    .headers("Set-Cookie")
                     .firstNotNullOfOrNull { cookie ->
                         Regex("""(?:^|;\s*)token=([^;]+)""").find(cookie)?.groupValues?.get(1)
                     }
@@ -123,7 +126,10 @@ abstract class MovieBox : AniSource() {
 
     // ============================== BFF calls =============================
 
-    private data class RawResponse(val code: Int, val body: String)
+    private data class RawResponse(
+        val code: Int,
+        val body: String,
+    )
 
     private suspend fun rawCall(request: Request): RawResponse = withContext(Dispatchers.IO) {
         client.newCall(request).execute().use { response ->
@@ -132,20 +138,24 @@ abstract class MovieBox : AniSource() {
         }
     }
 
-    private fun isAuthFailure(raw: RawResponse): Boolean =
-        raw.code == 401 || (raw.code == 400 && raw.body.contains("invalid token", ignoreCase = true))
+    private fun isAuthFailure(raw: RawResponse): Boolean = raw.code == 401 || (raw.code == 400 && raw.body.contains("invalid token", ignoreCase = true))
 
     /**
      * One BFF request with guest auth. [path] is relative to [apiBase] and
      * may already carry a query string; the `host` param is appended.
      * Returns the parsed root object; payload lives under `data`.
      */
-    private suspend fun bff(path: String, postBody: String? = null): JsonObject {
+    private suspend fun bff(
+        path: String,
+        postBody: String? = null,
+    ): JsonObject {
         suspend fun attempt(bearer: String?): RawResponse {
             val separator = if ('?' in path) '&' else '?'
-            val builder = Request.Builder()
-                .url("$apiBase$path${separator}host=$host")
-                .headers(headers)
+            val builder =
+                Request
+                    .Builder()
+                    .url("$apiBase$path${separator}host=$host")
+                    .headers(headers)
             if (!bearer.isNullOrBlank()) builder.header("Authorization", "Bearer $bearer")
             if (postBody != null) {
                 builder.post(postBody.toRequestBody("application/json".toMediaType()))
@@ -187,21 +197,25 @@ abstract class MovieBox : AniSource() {
         for (opElement in operating) {
             val op = opElement.obj() ?: continue
             when (op.str("type")) {
-                "BANNER" -> op.obj("banner")?.arr("items")?.forEach { itemElement ->
-                    val item = itemElement.obj() ?: return@forEach
-                    val subject = item.obj("subject") ?: return@forEach
-                    subject.toSAnime(
-                        fallbackTitle = item.str("title"),
-                        fallbackCover = item.obj("image")?.str("url"),
-                        fallbackPath = item.str("detailPath"),
-                    )?.let { if (seen.add(it.url)) out.add(it) }
+                "BANNER" -> {
+                    op.obj("banner")?.arr("items")?.forEach { itemElement ->
+                        val item = itemElement.obj() ?: return@forEach
+                        val subject = item.obj("subject") ?: return@forEach
+                        subject
+                            .toSAnime(
+                                fallbackTitle = item.str("title"),
+                                fallbackCover = item.obj("image")?.str("url"),
+                                fallbackPath = item.str("detailPath"),
+                            )?.let { if (seen.add(it.url)) out.add(it) }
+                    }
                 }
-                "SUBJECTS_MOVIE", "SUBJECTS_TV", "SUBJECTS_ANIMATION" ->
+                "SUBJECTS_MOVIE", "SUBJECTS_TV", "SUBJECTS_ANIMATION" -> {
                     op.arr("subjects")?.forEach { subjectElement ->
                         subjectElement.obj()?.toSAnime()?.let {
                             if (seen.add(it.url)) out.add(it)
                         }
                     }
+                }
             }
         }
         return out
@@ -212,10 +226,11 @@ abstract class MovieBox : AniSource() {
     // less firmly than home/search; fall back to the home feed on failure.
 
     override suspend fun getLatestUpdates(page: Int): AnimesPage {
-        val trending = runCatching {
-            val root = bff("/subject/trending?page=$page&perPage=$PAGE_SIZE")
-            parseSubjectList(root)
-        }.getOrNull()
+        val trending =
+            runCatching {
+                val root = bff("/subject/trending?page=$page&perPage=$PAGE_SIZE")
+                parseSubjectList(root)
+            }.getOrNull()
         if (!trending.isNullOrEmpty()) {
             return AnimesPage(trending, trending.size >= PAGE_SIZE)
         }
@@ -224,20 +239,26 @@ abstract class MovieBox : AniSource() {
 
     // =============================== Search ===============================
 
-    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
+    override suspend fun getSearchAnime(
+        page: Int,
+        query: String,
+        filters: AnimeFilterList,
+    ): AnimesPage {
         if (query.isBlank()) return getPopularAnime(page)
         val keyword = query.replace("\\", "\\\\").replace("\"", "\\\"")
-        val root = bff(
-            "/subject/search",
-            postBody = """{"keyword":"$keyword","page":$page,"perPage":$PAGE_SIZE}""",
-        )
+        val root =
+            bff(
+                "/subject/search",
+                postBody = """{"keyword":"$keyword","page":$page,"perPage":$PAGE_SIZE}""",
+            )
         val items = parseSubjectList(root)
         val pager = root.data()?.obj()?.obj("pager")
         val total = pager?.int("totalCount") ?: root.data()?.obj()?.int("total")
-        val hasNext = when {
-            total != null -> page * PAGE_SIZE < total
-            else -> items.size >= PAGE_SIZE
-        }
+        val hasNext =
+            when {
+                total != null -> page * PAGE_SIZE < total
+                else -> items.size >= PAGE_SIZE
+            }
         return AnimesPage(items, hasNext)
     }
 
@@ -295,13 +316,17 @@ abstract class MovieBox : AniSource() {
         val root = bff("/detail?detailPath=$detailPath")
         val data = root.data()?.obj() ?: throw IOException("MovieBox detail empty")
         val subject = data.obj("subject") ?: throw IOException("MovieBox detail has no subject")
-        val seasons = data.obj("resource")?.arr("seasons")
-            ?.mapNotNull { it.obj() }
-            ?: emptyList()
-        val stars = data.arr("stars")?.mapNotNull { star ->
-            star.obj()?.let { it.str("name") ?: it.str("starName") }
-                ?: (star as? JsonPrimitive)?.contentOrNull
-        } ?: emptyList()
+        val seasons =
+            data
+                .obj("resource")
+                ?.arr("seasons")
+                ?.mapNotNull { it.obj() }
+                ?: emptyList()
+        val stars =
+            data.arr("stars")?.mapNotNull { star ->
+                star.obj()?.let { it.str("name") ?: it.str("starName") }
+                    ?: (star as? JsonPrimitive)?.contentOrNull
+            } ?: emptyList()
         return Detail(subject, seasons, stars)
     }
 
@@ -313,31 +338,36 @@ abstract class MovieBox : AniSource() {
             title = s.str("title") ?: "Unknown"
             thumbnail_url = s.obj("cover")?.str("url")
             author = stars.takeIf { it.isNotEmpty() }?.joinToString()
-            genre = listOfNotNull(
-                s.str("genre") ?: s.arr("genres")?.mapNotNull {
-                    it.obj()?.str("name") ?: (it as? JsonPrimitive)?.contentOrNull
-                }?.joinToString(),
-                s.str("countryName") ?: s.str("country"),
-                s.str("language"),
-            ).filter { it.isNotBlank() }.joinToString().ifBlank { null }
+            genre =
+                listOfNotNull(
+                    s.str("genre") ?: s
+                        .arr("genres")
+                        ?.mapNotNull {
+                            it.obj()?.str("name") ?: (it as? JsonPrimitive)?.contentOrNull
+                        }?.joinToString(),
+                    s.str("countryName") ?: s.str("country"),
+                    s.str("language"),
+                ).filter { it.isNotBlank() }.joinToString().ifBlank { null }
             status = if (seasons.isEmpty()) SAnime.COMPLETED else SAnime.UNKNOWN
-            description = buildString {
-                val meta = listOfNotNull(
-                    s.str("releaseDate")?.take(4)?.let { "Year: $it" },
-                    s.str("imdbRatingValue")?.let { "IMDb: $it" },
-                    s.str("corner")?.let { "Badge: $it" },
-                    when (s.int("subjectType")) {
-                        1 -> "Type: Movie"
-                        2 -> "Type: Series"
-                        else -> null
-                    },
-                )
-                if (meta.isNotEmpty()) append(meta.joinToString("  •  "), "\n\n")
-                append(
-                    s.str("description") ?: s.str("intro") ?: s.str("synopsis") ?: "",
-                )
-                if (lockedNote != null) append("\n\n", lockedNote)
-            }.trim().ifBlank { null }
+            description =
+                buildString {
+                    val meta =
+                        listOfNotNull(
+                            s.str("releaseDate")?.take(4)?.let { "Year: $it" },
+                            s.str("imdbRatingValue")?.let { "IMDb: $it" },
+                            s.str("corner")?.let { "Badge: $it" },
+                            when (s.int("subjectType")) {
+                                1 -> "Type: Movie"
+                                2 -> "Type: Series"
+                                else -> null
+                            },
+                        )
+                    if (meta.isNotEmpty()) append(meta.joinToString("  •  "), "\n\n")
+                    append(
+                        s.str("description") ?: s.str("intro") ?: s.str("synopsis") ?: "",
+                    )
+                    if (lockedNote != null) append("\n\n", lockedNote)
+                }.trim().ifBlank { null }
         }
     }
 
@@ -346,11 +376,9 @@ abstract class MovieBox : AniSource() {
      * one. Keys seen in public docs: freeNum (also free_episodes / free_num
      * in wrapper shapes). Null = not stated; the play-time gate still applies.
      */
-    private fun JsonObject.freeCap(): Int? =
-        int("freeNum") ?: int("free_num") ?: int("freeEpisodes") ?: int("free_episodes")
+    private fun JsonObject.freeCap(): Int? = int("freeNum") ?: int("free_num") ?: int("freeEpisodes") ?: int("free_episodes")
 
-    private fun JsonObject.isVipLocked(): Boolean =
-        bool("vipLocked") == true || bool("vip_locked") == true || bool("locked") == true
+    private fun JsonObject.isVipLocked(): Boolean = bool("vipLocked") == true || bool("vip_locked") == true || bool("locked") == true
 
     private fun Detail.lockedEpisodesNote(): String? {
         var locked = 0
@@ -373,11 +401,12 @@ abstract class MovieBox : AniSource() {
     private fun JsonObject.episodeNumbers(): List<Int> {
         val allEp = arr("allEp") ?: arr("episodes") ?: arr("episodeList")
         if (allEp != null) {
-            val numbers = allEp.mapNotNull { element ->
-                element.obj()?.let { it.int("ep") ?: it.int("episode") ?: it.int("number") }
-                    ?: (element as? JsonPrimitive)?.intOrNull
-                    ?: (element as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
-            }
+            val numbers =
+                allEp.mapNotNull { element ->
+                    element.obj()?.let { it.int("ep") ?: it.int("episode") ?: it.int("number") }
+                        ?: (element as? JsonPrimitive)?.intOrNull
+                        ?: (element as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
+                }
             if (numbers.isNotEmpty()) return numbers.distinct().sorted()
         }
         val maxEp = int("maxEp") ?: int("episodeCount") ?: int("totalEpisodes") ?: 0
@@ -385,9 +414,10 @@ abstract class MovieBox : AniSource() {
     }
 
     private fun Detail.toEpisodes(detailPath: String): List<SEpisode> {
-        val subjectId = subject.str("subjectId")
-            ?: subject.int("subjectId")?.toString()
-            ?: throw IOException("MovieBox detail has no subjectId")
+        val subjectId =
+            subject.str("subjectId")
+                ?: subject.int("subjectId")?.toString()
+                ?: throw IOException("MovieBox detail has no subjectId")
         val path = subject.str("detailPath") ?: detailPath
 
         // Movie (no seasons, or subjectType 1): single episode, se=0 ep=0.
@@ -451,19 +481,25 @@ abstract class MovieBox : AniSource() {
         if (!forceRefresh && cached != null && System.currentTimeMillis() < playerDomainExpiry) {
             return cached
         }
-        val domain = runCatching {
-            val root = bff("/media-player/get-domain")
-            (root.data() as? JsonPrimitive)?.contentOrNull
-                ?: root.data()?.obj()?.str("domain")
-        }.getOrNull()?.trimEnd('/') ?: baseUrl
+        val domain =
+            runCatching {
+                val root = bff("/media-player/get-domain")
+                (root.data() as? JsonPrimitive)?.contentOrNull
+                    ?: root.data()?.obj()?.str("domain")
+            }.getOrNull()?.trimEnd('/') ?: baseUrl
         playerDomain = domain
         playerDomainExpiry = System.currentTimeMillis() + 5 * 60 * 1000L
         return domain
     }
 
-    private fun playerReferer(domain: String, detailPath: String, subjectId: String, se: Int, ep: Int): String =
-        "$domain/spa/videoPlayPage/movies/$detailPath" +
-            "?id=$subjectId&type=/movie/detail&detailSe=$se&detailEp=$ep&lang=en"
+    private fun playerReferer(
+        domain: String,
+        detailPath: String,
+        subjectId: String,
+        se: Int,
+        ep: Int,
+    ): String = "$domain/spa/videoPlayPage/movies/$detailPath" +
+        "?id=$subjectId&type=/movie/detail&detailSe=$se&detailEp=$ep&lang=en"
 
     private suspend fun play(
         detailPath: String,
@@ -471,15 +507,19 @@ abstract class MovieBox : AniSource() {
         se: Int,
         ep: Int,
     ): Pair<JsonObject, String> {
-        suspend fun attempt(domain: String, bearer: String?): RawResponse {
+        suspend fun attempt(
+            domain: String,
+            bearer: String?,
+        ): RawResponse {
             val referer = playerReferer(domain, detailPath, subjectId, se, ep)
-            val builder = Request.Builder()
-                .url(
-                    "$apiBase/subject/play?subjectId=$subjectId&se=$se&ep=$ep" +
-                        "&detailPath=$detailPath&host=$host",
-                )
-                .header("Referer", referer)
-                .header("Accept", "application/json")
+            val builder =
+                Request
+                    .Builder()
+                    .url(
+                        "$apiBase/subject/play?subjectId=$subjectId&se=$se&ep=$ep" +
+                            "&detailPath=$detailPath&host=$host",
+                    ).header("Referer", referer)
+                    .header("Accept", "application/json")
             headers["User-Agent"]?.let { builder.header("User-Agent", it) }
             if (!bearer.isNullOrBlank()) builder.header("Authorization", "Bearer $bearer")
             return rawCall(builder.build())
@@ -498,8 +538,9 @@ abstract class MovieBox : AniSource() {
         }
         if (raw.code == 429) throw IOException("MovieBox rate limit (429), try again later")
         if (raw.code !in 200..299) throw IOException("MovieBox play HTTP ${raw.code}")
-        val root = runCatching { Json.parseToJsonElement(raw.body).jsonObject }
-            .getOrElse { throw IOException("MovieBox play returned non-JSON") }
+        val root =
+            runCatching { Json.parseToJsonElement(raw.body).jsonObject }
+                .getOrElse { throw IOException("MovieBox play returned non-JSON") }
         val data = root.data()?.obj() ?: throw IOException("MovieBox play empty")
         return data to playerReferer(domain, detailPath, subjectId, se, ep)
     }
@@ -532,13 +573,16 @@ abstract class MovieBox : AniSource() {
                 },
             )
         }
-        val maxResolution = data.int("maxResolution")
-            ?: data.str("maxResolution")?.filter { it.isDigit() }?.toIntOrNull()
+        val maxResolution =
+            data.int("maxResolution")
+                ?: data.str("maxResolution")?.filter { it.isDigit() }?.toIntOrNull()
 
-        val videoHeaders = Headers.Builder()
-            .add("Referer", referer)
-            .apply { headers["User-Agent"]?.let { add("User-Agent", it) } }
-            .build()
+        val videoHeaders =
+            Headers
+                .Builder()
+                .add("Referer", referer)
+                .apply { headers["User-Agent"]?.let { add("User-Agent", it) } }
+                .build()
 
         val subtitles = fetchCaptions(detailPath, subjectId, data)
 
@@ -549,8 +593,9 @@ abstract class MovieBox : AniSource() {
             val stream = element.obj() ?: return@forEach
             if (stream.isVipLocked()) return@forEach
             val url = stream.str("url") ?: return@forEach
-            val resolution = stream.int("resolutions")
-                ?: stream.str("resolutions")?.filter { it.isDigit() }?.toIntOrNull()
+            val resolution =
+                stream.int("resolutions")
+                    ?: stream.str("resolutions")?.filter { it.isDigit() }?.toIntOrNull()
             if (maxResolution != null && resolution != null && resolution > maxResolution) {
                 return@forEach
             }
@@ -559,12 +604,13 @@ abstract class MovieBox : AniSource() {
             videos.add(
                 Video(
                     videoUrl = url,
-                    videoTitle = buildString {
-                        append("MovieBox ", format)
-                        resolution?.let { append(" ", it, "p") }
-                        codec?.let { append(" (", it, ")") }
-                        if (limited) append(" - Limited Free")
-                    },
+                    videoTitle =
+                        buildString {
+                            append("MovieBox ", format)
+                            resolution?.let { append(" ", it, "p") }
+                            codec?.let { append(" (", it, ")") }
+                            if (limited) append(" - Limited Free")
+                        },
                     resolution = resolution,
                     headers = videoHeaders,
                     subtitleTracks = subtitles,
@@ -576,21 +622,24 @@ abstract class MovieBox : AniSource() {
         for ((key, label) in listOf("hls" to "HLS", "dash" to "DASH")) {
             data.arr(key)?.forEach { element ->
                 val entry = element.obj()
-                val url = entry?.str("url")
-                    ?: (element as? JsonPrimitive)?.contentOrNull
-                    ?: return@forEach
+                val url =
+                    entry?.str("url")
+                        ?: (element as? JsonPrimitive)?.contentOrNull
+                        ?: return@forEach
                 if (entry?.isVipLocked() == true) return@forEach
-                val resolution = entry?.int("resolutions")
-                    ?: entry?.str("resolutions")?.filter { it.isDigit() }?.toIntOrNull()
+                val resolution =
+                    entry?.int("resolutions")
+                        ?: entry?.str("resolutions")?.filter { it.isDigit() }?.toIntOrNull()
                 if (maxResolution != null && resolution != null && resolution > maxResolution) {
                     return@forEach
                 }
                 videos.add(
                     Video(
                         videoUrl = url,
-                        videoTitle = "MovieBox $label" +
-                            (resolution?.let { " ${it}p" } ?: "") +
-                            if (limited) " - Limited Free" else "",
+                        videoTitle =
+                            "MovieBox $label" +
+                                (resolution?.let { " ${it}p" } ?: "") +
+                                if (limited) " - Limited Free" else "",
                         resolution = resolution,
                         headers = videoHeaders,
                         subtitleTracks = subtitles,
@@ -618,26 +667,31 @@ abstract class MovieBox : AniSource() {
         subjectId: String,
         playData: JsonObject,
     ): List<Track> = runCatching {
-        val firstStream = playData.arr("streams")?.firstOrNull()?.obj()
-            ?: playData.arr("dash")?.firstOrNull()?.obj()
-            ?: return@runCatching emptyList()
-        val streamId = firstStream.str("id")
-            ?: firstStream.int("id")?.toString()
-            ?: return@runCatching emptyList()
+        val firstStream =
+            playData.arr("streams")?.firstOrNull()?.obj()
+                ?: playData.arr("dash")?.firstOrNull()?.obj()
+                ?: return@runCatching emptyList()
+        val streamId =
+            firstStream.str("id")
+                ?: firstStream.int("id")?.toString()
+                ?: return@runCatching emptyList()
         val format = firstStream.str("format") ?: "MP4"
-        val root = bff(
-            "/subject/caption?format=$format&id=$streamId" +
-                "&subjectId=$subjectId&detailPath=$detailPath",
-        )
+        val root =
+            bff(
+                "/subject/caption?format=$format&id=$streamId" +
+                    "&subjectId=$subjectId&detailPath=$detailPath",
+            )
         val data = root.data()
-        val captions = data?.obj()?.arr("captions")
-            ?: (data as? JsonArray)
-            ?: return@runCatching emptyList()
+        val captions =
+            data?.obj()?.arr("captions")
+                ?: (data as? JsonArray)
+                ?: return@runCatching emptyList()
         captions.mapNotNull { element ->
             val caption = element.obj() ?: return@mapNotNull null
             val url = caption.str("url") ?: return@mapNotNull null
-            val lang = caption.str("lanName") ?: caption.str("lan")
-                ?: caption.str("language") ?: "Unknown"
+            val lang =
+                caption.str("lanName") ?: caption.str("lan")
+                    ?: caption.str("language") ?: "Unknown"
             Track(url, lang)
         }
     }.getOrDefault(emptyList())
@@ -647,16 +701,18 @@ abstract class MovieBox : AniSource() {
     // varies by title/mirror, so nothing here assumes a strict schema.
 
     private fun JsonElement?.obj(): JsonObject? = (this as? JsonObject)
+
     private fun JsonObject.obj(key: String): JsonObject? = this[key].obj()
+
     private fun JsonObject.arr(key: String): JsonArray? = this[key] as? JsonArray
-    private fun JsonObject.str(key: String): String? =
-        (this[key] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
-    private fun JsonObject.int(key: String): Int? =
-        (this[key] as? JsonPrimitive)?.let { it.intOrNull ?: it.contentOrNull?.toIntOrNull() }
-    private fun JsonObject.bool(key: String): Boolean? =
-        (this[key] as? JsonPrimitive)?.let {
-            it.booleanOrNull ?: it.contentOrNull?.toBooleanStrictOrNull()
-        }
+
+    private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+
+    private fun JsonObject.int(key: String): Int? = (this[key] as? JsonPrimitive)?.let { it.intOrNull ?: it.contentOrNull?.toIntOrNull() }
+
+    private fun JsonObject.bool(key: String): Boolean? = (this[key] as? JsonPrimitive)?.let {
+        it.booleanOrNull ?: it.contentOrNull?.toBooleanStrictOrNull()
+    }
 
     companion object {
         private const val PAGE_SIZE = 24

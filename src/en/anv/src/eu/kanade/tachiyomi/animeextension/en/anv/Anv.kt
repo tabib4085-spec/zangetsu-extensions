@@ -42,12 +42,12 @@ import kotlin.coroutines.cancellation.CancellationException
  */
 @Source
 abstract class Anv : AniSource() {
-
     private val apiUrl = "https://shirayuki-anime-api-ruby.vercel.app/api/v2/anv"
 
     override val supportsLatest = true
 
-    override fun headersBuilder() = Headers.Builder()
+    override fun headersBuilder() = Headers
+        .Builder()
         .add("Accept", "application/json, text/plain, */*")
         .add("Accept-Language", "en-US,en;q=0.9")
         .add("Referer", "$baseUrl/")
@@ -68,9 +68,12 @@ abstract class Anv : AniSource() {
     override suspend fun getLatestUpdates(page: Int): AnimesPage = getBrowsePage(page)
 
     private suspend fun getBrowsePage(page: Int): AnimesPage {
-        val url = "$apiUrl/browse".toHttpUrl().newBuilder()
-            .addQueryParameter("page", page.toString())
-            .build()
+        val url =
+            "$apiUrl/browse"
+                .toHttpUrl()
+                .newBuilder()
+                .addQueryParameter("page", page.toString())
+                .build()
         val data = client.get(url).parseAs<Envelope<PageDto>>().data
         return AnimesPage(
             data?.results.orEmpty().mapNotNull { it.toSAnime() },
@@ -81,12 +84,19 @@ abstract class Anv : AniSource() {
     // =============================== Search ===============================
     override fun getFilterList(): AnimeFilterList = AnimeFilterList()
 
-    override suspend fun getSearchAnime(page: Int, query: String, filters: AnimeFilterList): AnimesPage {
+    override suspend fun getSearchAnime(
+        page: Int,
+        query: String,
+        filters: AnimeFilterList,
+    ): AnimesPage {
         if (query.isBlank()) return getBrowsePage(page)
-        val url = "$apiUrl/search".toHttpUrl().newBuilder()
-            .addQueryParameter("q", query.trim())
-            .addQueryParameter("page", page.toString())
-            .build()
+        val url =
+            "$apiUrl/search"
+                .toHttpUrl()
+                .newBuilder()
+                .addQueryParameter("q", query.trim())
+                .addQueryParameter("page", page.toString())
+                .build()
         val data = client.get(url).parseAs<Envelope<PageDto>>().data
         return AnimesPage(
             data?.results.orEmpty().mapNotNull { it.toSAnime() },
@@ -107,18 +117,23 @@ abstract class Anv : AniSource() {
 
         val slug = slugOf(anime.url)
         // One details call carries both metadata and episodesList.
-        val details = client.get("$apiUrl/anime/$slug")
-            .parseAs<Envelope<DetailsDto>>().data
-            ?: throw Exception("No details returned for $slug")
+        val details =
+            client
+                .get("$apiUrl/anime/$slug")
+                .parseAs<Envelope<DetailsDto>>()
+                .data
+                ?: throw Exception("No details returned for $slug")
 
         return SAnimeUpdate(
             anime = if (fetchDetails) details.toSAnime(slug) else anime,
-            episodes = if (fetchEpisodes) {
-                details.episodesList.mapNotNull { it.toSEpisode(slug) }
-                    .sortedByDescending { it.episode_number }
-            } else {
-                episodes
-            },
+            episodes =
+                if (fetchEpisodes) {
+                    details.episodesList
+                        .mapNotNull { it.toSEpisode(slug) }
+                        .sortedByDescending { it.episode_number }
+                } else {
+                    episodes
+                },
         )
     }
 
@@ -133,6 +148,7 @@ abstract class Anv : AniSource() {
     }
 
     // ============================ Video Links =============================
+
     /**
      * Documented sources endpoint:
      *   GET /episode/sources?animeId=<slug>&ep=<n>&category=sub|dub
@@ -150,26 +166,32 @@ abstract class Anv : AniSource() {
             throw Exception("Unrecognised episode url: ${episode.url}")
         }
 
-        val streamHeaders = Headers.Builder()
-            .add("Referer", "$baseUrl/")
-            .add("Origin", baseUrl)
-            .build()
+        val streamHeaders =
+            Headers
+                .Builder()
+                .add("Referer", "$baseUrl/")
+                .add("Origin", baseUrl)
+                .build()
 
         val videos = mutableListOf<Video>()
         for (category in listOf("sub", "dub")) {
-            val found = runCatchingCancellable { fetchSources(slug, number, category) }
-                ?: continue
-            val subtitles = found.subtitles
-                .distinctBy { it.url to it.lang }
+            val found =
+                runCatchingCancellable { fetchSources(slug, number, category) }
+                    ?: continue
+            val subtitles =
+                found.subtitles
+                    .distinctBy { it.url to it.lang }
             found.videos.distinctBy { it.url }.forEach { video ->
-                val label = video.label?.takeIf { it.isNotBlank() }
-                    ?: if (video.url.contains(".m3u8")) "HLS" else "MP4"
-                videos += Video(
-                    videoUrl = video.url,
-                    videoTitle = "${category.uppercase()} - $label",
-                    headers = streamHeaders,
-                    subtitleTracks = subtitles,
-                )
+                val label =
+                    video.label?.takeIf { it.isNotBlank() }
+                        ?: if (video.url.contains(".m3u8")) "HLS" else "MP4"
+                videos +=
+                    Video(
+                        videoUrl = video.url,
+                        videoTitle = "${category.uppercase()} - $label",
+                        headers = streamHeaders,
+                        subtitleTracks = subtitles,
+                    )
             }
         }
 
@@ -187,14 +209,24 @@ abstract class Anv : AniSource() {
         val subtitles: List<Track>,
     )
 
-    private class FoundUrl(val url: String, val label: String?)
+    private class FoundUrl(
+        val url: String,
+        val label: String?,
+    )
 
-    private suspend fun fetchSources(slug: String, number: Int, category: String): FoundSources {
-        val url = "$apiUrl/episode/sources".toHttpUrl().newBuilder()
-            .addQueryParameter("animeId", slug)
-            .addQueryParameter("ep", number.toString())
-            .addQueryParameter("category", category)
-            .build()
+    private suspend fun fetchSources(
+        slug: String,
+        number: Int,
+        category: String,
+    ): FoundSources {
+        val url =
+            "$apiUrl/episode/sources"
+                .toHttpUrl()
+                .newBuilder()
+                .addQueryParameter("animeId", slug)
+                .addQueryParameter("ep", number.toString())
+                .addQueryParameter("category", category)
+                .build()
         val body = client.get(url).use { it.body.string() }
         val root = body.parseAs<JsonElement>()
 
@@ -212,33 +244,40 @@ abstract class Anv : AniSource() {
     ) {
         when (element) {
             is JsonObject -> {
-                val label = LABEL_KEYS.firstNotNullOfOrNull { key ->
-                    (element[key] as? JsonPrimitive)
-                        ?.takeIf { it.isString }
-                        ?.content
-                        ?.takeIf { it.isNotBlank() && !it.startsWith("http") }
-                } ?: contextLabel
+                val label =
+                    LABEL_KEYS.firstNotNullOfOrNull { key ->
+                        (element[key] as? JsonPrimitive)
+                            ?.takeIf { it.isString }
+                            ?.content
+                            ?.takeIf { it.isNotBlank() && !it.startsWith("http") }
+                    } ?: contextLabel
                 element.values.forEach { collectUrls(it, label, videos, subtitles) }
             }
-            is JsonArray -> element.forEach { collectUrls(it, contextLabel, videos, subtitles) }
+            is JsonArray -> {
+                element.forEach { collectUrls(it, contextLabel, videos, subtitles) }
+            }
             is JsonPrimitive -> {
                 if (!element.isString) return
                 val value = element.content.trim()
                 if (!value.startsWith("http://") && !value.startsWith("https://")) return
                 val lower = value.lowercase()
                 when {
-                    ".vtt" in lower || ".srt" in lower || ".ass" in lower ->
+                    ".vtt" in lower || ".srt" in lower || ".ass" in lower -> {
                         subtitles += Track(value, contextLabel ?: "Subtitle")
-                    ".m3u8" in lower || ".mp4" in lower ->
+                    }
+                    ".m3u8" in lower || ".mp4" in lower -> {
                         videos += FoundUrl(value, contextLabel)
+                    }
                 }
             }
         }
     }
 
     // ============================= Utilities ==============================
+
     /** Accepts a bare slug, "/anime/<slug>", or a full anv.to anime URL. */
-    private fun slugOf(url: String): String = url.trim()
+    private fun slugOf(url: String): String = url
+        .trim()
         .removePrefix(baseUrl)
         .removePrefix("https://anv.to")
         .removePrefix("http://anv.to")
@@ -264,16 +303,20 @@ abstract class Anv : AniSource() {
 
     private fun AnimeDto.toSAnime(): SAnime? {
         val slug = id?.takeIf { it.isNotBlank() } ?: return null
-        val name = title?.takeIf { it.isNotBlank() }
-            ?: romajiTitle?.takeIf { it.isNotBlank() }
-            ?: return null
+        val name =
+            title?.takeIf { it.isNotBlank() }
+                ?: romajiTitle?.takeIf { it.isNotBlank() }
+                ?: return null
         return SAnime.create().apply {
             url = slug
             title = name
             thumbnail_url = poster
             background_url = banner
-            genre = genres.filter { it.isNotBlank() && it != "unknown" }
-                .joinToString().takeIf { it.isNotBlank() }
+            genre =
+                genres
+                    .filter { it.isNotBlank() && it != "unknown" }
+                    .joinToString()
+                    .takeIf { it.isNotBlank() }
             status = parseStatus(this@toSAnime.status)
         }
     }
@@ -286,23 +329,28 @@ abstract class Anv : AniSource() {
         thumbnail_url = poster
         background_url = banner
         author = studios.joinToString().takeIf { it.isNotBlank() }
-        genre = genres.filter { it.isNotBlank() && it != "unknown" }
-            .joinToString().takeIf { it.isNotBlank() }
+        genre =
+            genres
+                .filter { it.isNotBlank() && it != "unknown" }
+                .joinToString()
+                .takeIf { it.isNotBlank() }
         status = parseStatus(this@toSAnime.status)
-        description = buildString {
-            this@toSAnime.description?.takeIf { it.isNotBlank() }?.let { append(it.trim()) }
-            val extras = buildList {
-                score?.let { add("**Score:** ${it / 10.0}") }
-                format?.let { add("**Format:** $it") }
-                year?.let { add("**Year:** $it") }
-                episodes?.let { add("**Episodes:** $it") }
-                malId?.let { add("[MAL](https://myanimelist.net/anime/$it)") }
-            }
-            if (extras.isNotEmpty()) {
-                if (isNotEmpty()) append("\n\n")
-                append(extras.joinToString("\n"))
-            }
-        }.takeIf { it.isNotBlank() }
+        description =
+            buildString {
+                this@toSAnime.description?.takeIf { it.isNotBlank() }?.let { append(it.trim()) }
+                val extras =
+                    buildList {
+                        score?.let { add("**Score:** ${it / 10.0}") }
+                        format?.let { add("**Format:** $it") }
+                        year?.let { add("**Year:** $it") }
+                        episodes?.let { add("**Episodes:** $it") }
+                        malId?.let { add("[MAL](https://myanimelist.net/anime/$it)") }
+                    }
+                if (extras.isNotEmpty()) {
+                    if (isNotEmpty()) append("\n\n")
+                    append(extras.joinToString("\n"))
+                }
+            }.takeIf { it.isNotBlank() }
     }
 
     private fun EpisodeDto.toSEpisode(slug: String): SEpisode? {
@@ -335,9 +383,16 @@ abstract class Anv : AniSource() {
 
     companion object {
         private val EPISODE_SUFFIX_REGEX = Regex("""^(.+)-episode-(\d+)$""")
-        private val LABEL_KEYS = listOf(
-            "server", "serverName", "name", "label", "quality",
-            "lang", "language", "title",
-        )
+        private val LABEL_KEYS =
+            listOf(
+                "server",
+                "serverName",
+                "name",
+                "label",
+                "quality",
+                "lang",
+                "language",
+                "title",
+            )
     }
 }
