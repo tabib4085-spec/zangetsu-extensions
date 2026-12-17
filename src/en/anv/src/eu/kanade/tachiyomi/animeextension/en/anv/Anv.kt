@@ -8,6 +8,9 @@ import eu.kanade.tachiyomi.animeextension.en.anv.dto.Envelope
 import eu.kanade.tachiyomi.animeextension.en.anv.dto.EpisodeDto
 import eu.kanade.tachiyomi.animeextension.en.anv.dto.HomeDto
 import eu.kanade.tachiyomi.animeextension.en.anv.dto.PageDto
+import androidx.preference.ListPreference
+import androidx.preference.PreferenceScreen
+import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
 import eu.kanade.tachiyomi.animesource.model.Hoster
@@ -22,6 +25,7 @@ import keiyoushi.network.get
 import keiyoushi.network.post
 import keiyoushi.source.AniSource
 import keiyoushi.source.model.SAnimeUpdate
+import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -47,7 +51,11 @@ import kotlin.coroutines.cancellation.CancellationException
  * GETs against public JSON endpoints only.
  */
 @Source
-abstract class Anv : AniSource() {
+abstract class Anv :
+    AniSource(),
+    ConfigurableAnimeSource {
+
+    private val preferences by getPreferencesLazy()
     private val apiUrl = "https://shirayuki-anime-api-ruby.vercel.app/api/v2/anv"
 
     override val supportsLatest = true
@@ -318,13 +326,64 @@ abstract class Anv : AniSource() {
                 videos +=
                     Video(
                         videoUrl = url,
-                        videoTitle = "$variantId - $label",
+                        videoTitle = "$variantId - $label Auto",
                         headers = streamHeaders,
                         subtitleTracks = tracks,
                     )
             }
         }
-        return videos.distinctBy { it.videoTitle to it.videoUrl }
+        val expanded = mutableListOf<Video>()
+        for (video in videos) {
+            expanded += video
+            expanded += expandQualities(video, streamHeaders)
+        }
+        return sortByPreferences(expanded.distinctBy { it.videoTitle to it.videoUrl })
+    }
+
+    /**
+     * The site serves adaptive HLS; expose every rendition in the master
+     * playlist as its own quality option (no cap), keeping the master as
+     * the Auto entry. Variant URLs resolve against the master URL.
+     */
+    private suspend fun expandQualities(master: Video, headers: Headers): List<Video> {
+        if (!master.videoUrl.contains(".m3u8")) return emptyList()
+        val playlist =
+            runCatchingCancellable {
+                client.get(master.videoUrl, headers, ensureSuccess = false)
+                    .use { it.body.string() }
+            } ?: return emptyList()
+        if ("#EXT-X-STREAM-INF" !in playlist) return emptyList()
+
+        val base = master.videoUrl.substringBeforeLast('/') + "/"
+        val lines = playlist.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val variants = mutableListOf<Video>()
+        var pendingQuality: String? = null
+        for (line in lines) {
+            if (line.startsWith("#EXT-X-STREAM-INF")) {
+                val height =
+                    Regex("""RESOLUTION=\d+x(\d+)""")
+                        .find(line)?.groupValues?.get(1)
+                pendingQuality = height?.let { "${it}p" }
+            } else if (!line.startsWith("#") && pendingQuality != null) {
+                val variantUrl =
+                    when {
+                        line.startsWith("http") -> line
+                        line.startsWith("/") -> "$baseUrl$line"
+                        else -> base + line
+                    }
+                variants +=
+                    Video(
+                        videoUrl = variantUrl,
+                        videoTitle = "${master.videoTitle} ${pendingQuality}",
+                        headers = headers,
+                        subtitleTracks = master.subtitleTracks,
+                    )
+                pendingQuality = null
+            }
+        }
+        return variants.sortedByDescending {
+            Regex("""(\d+)p$""").find(it.videoTitle)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        }
     }
 
     private class FoundSources(
@@ -395,6 +454,85 @@ abstract class Anv : AniSource() {
                 }
             }
         }
+    }
+
+
+    // ============================== Settings ==============================
+    override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        ListPreference(screen.context).apply {
+            key = PREF_VERSION_KEY
+            title = "Preferred version"
+            entries = arrayOf("Sub", "Dub")
+            entryValues = arrayOf("SUB", "DUB")
+            setDefaultValue("SUB")
+            summary = "%s"
+        }.also(screen::addPreference)
+
+        ListPreference(screen.context).apply {
+            key = PREF_SERVER_KEY
+            title = "Preferred server"
+            entries = arrayOf("Orange", "Pear", "Banana")
+            entryValues = arrayOf("Orange", "Pear", "Banana")
+            setDefaultValue("Orange")
+            summary = "%s"
+        }.also(screen::addPreference)
+
+        ListPreference(screen.context).apply {
+            key = PREF_QUALITY_KEY
+            title = "Preferred quality"
+            entries = arrayOf("Highest", "1080p", "720p", "480p", "360p", "Auto")
+            entryValues = arrayOf("highest", "1080p", "720p", "480p", "360p", "Auto")
+            setDefaultValue("highest")
+            summary = "%s"
+        }.also(screen::addPreference)
+
+        ListPreference(screen.context).apply {
+            key = PREF_SUBTITLE_KEY
+            title = "Preferred subtitle language"
+            entries = arrayOf("English", "Any")
+            entryValues = arrayOf("English", "Any")
+            setDefaultValue("English")
+            summary = "%s"
+        }.also(screen::addPreference)
+    }
+
+    private fun sortByPreferences(videos: List<Video>): List<Video> {
+        val version = preferences.getString(PREF_VERSION_KEY, "SUB") ?: "SUB"
+        val server = preferences.getString(PREF_SERVER_KEY, "Orange") ?: "Orange"
+        val quality = preferences.getString(PREF_QUALITY_KEY, "highest") ?: "highest"
+        val subtitle = preferences.getString(PREF_SUBTITLE_KEY, "English") ?: "English"
+        fun qualityRank(title: String): Int {
+            val height =
+                Regex("""(\d+)p$""").find(title)?.groupValues?.get(1)?.toIntOrNull()
+            return when {
+                quality == "highest" -> -(height ?: 0)
+                title.endsWith(quality) -> 0
+                height != null -> 1
+                else -> 2
+            }
+        }
+        return videos
+            .map { video ->
+                if (subtitle == "Any") {
+                    video
+                } else {
+                    Video(
+                        videoUrl = video.videoUrl,
+                        videoTitle = video.videoTitle,
+                        headers = video.headers,
+                        subtitleTracks =
+                        video.subtitleTracks.sortedByDescending {
+                            it.lang.contains(subtitle, ignoreCase = true)
+                        },
+                    )
+                }
+            }.sortedWith(
+                compareBy(
+                    { !it.videoTitle.startsWith(version) },
+                    { !it.videoTitle.contains(server, ignoreCase = true) },
+                    { qualityRank(it.videoTitle) },
+                ),
+            )
     }
 
     // ============================= Utilities ==============================
@@ -506,6 +644,10 @@ abstract class Anv : AniSource() {
     }
 
     companion object {
+        private const val PREF_VERSION_KEY = "pref_preferred_version"
+        private const val PREF_SERVER_KEY = "pref_preferred_server"
+        private const val PREF_QUALITY_KEY = "pref_preferred_quality"
+        private const val PREF_SUBTITLE_KEY = "pref_preferred_subtitle"
         private val EPISODE_SUFFIX_REGEX = Regex("""^(.+)-episode-(\d+)$""")
         private val LABEL_KEYS =
             listOf(
