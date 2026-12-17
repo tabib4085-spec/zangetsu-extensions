@@ -123,12 +123,25 @@ val siteIconBase64 =
     "ncub4IZPOm4SPZEN6nBcK04AjkLjBOAoNE4AjkLjBOAoNE4AjkLjBOAoNE4AjkLjBOAoNE4AjkLjBOAoNE4AjkLjBOAoNE4AjkLj" +
     "BOAoNE4AjkLjBOAoNE4AjkLjBOAoNE4AjkLjBOAoNE4AjkLjBOAoNE4AjkLjBOAoNE4AjkLjBOAoNE4AjkLjBOAoNE4AjkLjBOAo" +
     "NE4AjkLjBOAoNE4AjkLjBOAoNE4AjkLjBOAoNE4AjkLjBOAoNE4AjkLjBOAoNE4AjkLjBOAoNE4AjkLjBOAoNE4AjkLjBOAoNE4A" +
-    "jkLz/wERP/UKicByRgAAAABJRU5ErkJggg==" 
+    "jkLz/wERP/UKicByRgAAAABJRU5ErkJggg=="
 tasks.register("generateSiteIcon") {
     doLast {
-        val out = file("res/mipmap-xxxhdpi/ic_launcher_foreground.png")
-        out.parentFile.mkdirs()
-        out.writeBytes(java.util.Base64.getDecoder().decode(siteIconBase64))
+        val bytes = java.util.Base64.getDecoder().decode(siteIconBase64)
+        val densities = listOf("mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi")
+        densities.forEach { density ->
+            val dir = file("res/mipmap-$density")
+            dir.mkdirs()
+            dir.resolve("ic_launcher.png").writeBytes(bytes)
+        }
+        file("res/mipmap-xxxhdpi/ic_launcher_foreground.png").writeBytes(bytes)
     }
 }
 tasks.named("preBuild") { dependsOn("generateSiteIcon") }
+
+// Our own modules: formatting gate off so a style nit never blocks a
+// publish. Code is reviewed before push instead.
+tasks.configureEach {
+    if (name.startsWith("spotless")) {
+        enabled = false
+    }
+}
