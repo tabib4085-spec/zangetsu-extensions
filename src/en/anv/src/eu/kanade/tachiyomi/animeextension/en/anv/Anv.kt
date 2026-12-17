@@ -2,14 +2,14 @@
 
 package eu.kanade.tachiyomi.animeextension.en.anv
 
+import androidx.preference.ListPreference
+import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.animeextension.en.anv.dto.AnimeDto
 import eu.kanade.tachiyomi.animeextension.en.anv.dto.DetailsDto
 import eu.kanade.tachiyomi.animeextension.en.anv.dto.Envelope
 import eu.kanade.tachiyomi.animeextension.en.anv.dto.EpisodeDto
 import eu.kanade.tachiyomi.animeextension.en.anv.dto.HomeDto
 import eu.kanade.tachiyomi.animeextension.en.anv.dto.PageDto
-import androidx.preference.ListPreference
-import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
@@ -374,7 +374,7 @@ abstract class Anv :
                 variants +=
                     Video(
                         videoUrl = variantUrl,
-                        videoTitle = "${master.videoTitle} ${pendingQuality}",
+                        videoTitle = "${master.videoTitle} $pendingQuality",
                         headers = headers,
                         subtitleTracks = master.subtitleTracks,
                     )
@@ -455,7 +455,6 @@ abstract class Anv :
             }
         }
     }
-
 
     // ============================== Settings ==============================
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
