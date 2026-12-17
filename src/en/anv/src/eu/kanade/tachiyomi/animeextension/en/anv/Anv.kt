@@ -19,6 +19,7 @@ import eu.kanade.tachiyomi.animesource.model.Video
 import keiyoushi.annotation.AnimiruOnly
 import keiyoushi.annotation.Source
 import keiyoushi.network.get
+import keiyoushi.network.post
 import keiyoushi.source.AniSource
 import keiyoushi.source.model.SAnimeUpdate
 import keiyoushi.utils.parseAs
@@ -28,6 +29,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import kotlin.coroutines.cancellation.CancellationException
 
 /**
@@ -169,6 +172,15 @@ abstract class Anv : AniSource() {
             throw Exception("Unrecognised episode url: ${episode.url}")
         }
 
+        // Native anv.to flow first: the wrapper streaming endpoints return
+        // HTTP 500 (its server-side session bootstrap is down), while the
+        // site itself only needs a shiro_watch cookie minted by loading the
+        // watch page, then POST /api/episode keyed by anv's numeric id.
+        val native =
+            runCatchingCancellable { fetchNativeVideos(slug, number) }
+                .orEmpty()
+        if (native.isNotEmpty()) return native.toHosterList()
+
         val streamHeaders =
             Headers
                 .Builder()
@@ -207,6 +219,114 @@ abstract class Anv : AniSource() {
         return videos.toHosterList()
     }
 
+    private suspend fun fetchNativeVideos(slug: String, number: Int): List<Video> {
+        val details =
+            client
+                .get("$apiUrl/anime/$slug")
+                .parseAs<Envelope<DetailsDto>>()
+                .data
+        val anvId = details?.anvId ?: return emptyList()
+        val watchUrl = "$baseUrl/anime/$slug-episode-$number"
+
+        // Loading the watch page with navigation headers mints the
+        // shiro_watch session cookie; /api/episode and /stream/* 403 without it.
+        val navHeaders =
+            Headers
+                .Builder()
+                .add("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .add("Accept-Language", "en-US,en;q=0.9")
+                .add("Referer", "$baseUrl/")
+                .add("Sec-Fetch-Dest", "document")
+                .add("Sec-Fetch-Mode", "navigate")
+                .add("Sec-Fetch-Site", "none")
+                .build()
+        val cookie =
+            client.get(watchUrl, navHeaders, ensureSuccess = false).use { response ->
+                response.headers("Set-Cookie")
+                    .firstNotNullOfOrNull { header ->
+                        Regex("""shiro_watch=([^;,]+)""").find(header)?.groupValues?.get(1)
+                    }?.let { "shiro_watch=$it" }
+            } ?: return emptyList()
+
+        val apiHeaders =
+            Headers
+                .Builder()
+                .add("Accept", "application/json")
+                .add("Accept-Language", "en-US,en;q=0.9")
+                .add("Content-Type", "application/json")
+                .add("Cookie", cookie)
+                .add("Origin", baseUrl)
+                .add("Referer", watchUrl)
+                .add("Sec-Fetch-Dest", "empty")
+                .add("Sec-Fetch-Mode", "cors")
+                .add("Sec-Fetch-Site", "same-origin")
+                .build()
+        val body =
+            """{"anilistId":$anvId,"malId":null,"episode":$number,"first":true,"prefer":"sub"}"""
+                .toRequestBody("application/json".toMediaType())
+        val root =
+            client
+                .post("$baseUrl/api/episode", apiHeaders, body, ensureSuccess = false)
+                .use { it.body.string() }
+                .parseAs<JsonElement>() as? JsonObject
+                ?: return emptyList()
+        if ((root["status"] as? JsonPrimitive)?.content != "ready") return emptyList()
+
+        val streamHeaders =
+            Headers
+                .Builder()
+                .add("Cookie", cookie)
+                .add("Origin", baseUrl)
+                .add("Referer", watchUrl)
+                .build()
+
+        val videos = mutableListOf<Video>()
+        val variants = root["variants"] as? JsonArray ?: return emptyList()
+        for (variantElement in variants) {
+            val variant = variantElement as? JsonObject ?: continue
+            val variantId =
+                (variant["id"] as? JsonPrimitive)?.content?.uppercase() ?: "SUB"
+            val sources = variant["sources"] as? JsonArray ?: continue
+            for (sourceElement in sources) {
+                val source = sourceElement as? JsonObject ?: continue
+                val rawUrl =
+                    (source["url"] as? JsonPrimitive)?.content
+                        ?.takeIf { it.isNotBlank() }
+                        ?: continue
+                val url = if (rawUrl.startsWith("http")) rawUrl else "$baseUrl$rawUrl"
+                val label =
+                    (source["label"] as? JsonPrimitive)?.content
+                        ?.takeIf { it.isNotBlank() }
+                        ?: "HLS"
+                val tracks =
+                    (source["tracks"] as? JsonArray)
+                        .orEmpty()
+                        .mapNotNull { trackElement ->
+                            val track = trackElement as? JsonObject ?: return@mapNotNull null
+                            val src =
+                                (track["src"] as? JsonPrimitive)?.content
+                                    ?.takeIf { it.isNotBlank() }
+                                    ?: return@mapNotNull null
+                            val trackUrl =
+                                if (src.startsWith("http")) src else "$baseUrl$src"
+                            val lang =
+                                (track["label"] as? JsonPrimitive)?.content
+                                    ?: (track["language"] as? JsonPrimitive)?.content
+                                    ?: "Subtitle"
+                            Track(trackUrl, lang)
+                        }.distinctBy { it.url to it.lang }
+                videos +=
+                    Video(
+                        videoUrl = url,
+                        videoTitle = "$variantId - $label",
+                        headers = streamHeaders,
+                        subtitleTracks = tracks,
+                    )
+            }
+        }
+        return videos.distinctBy { it.videoTitle to it.videoUrl }
+    }
+
     private class FoundSources(
         val videos: List<FoundUrl>,
         val subtitles: List<Track>,
@@ -229,6 +349,7 @@ abstract class Anv : AniSource() {
                 .addQueryParameter("animeId", slug)
                 .addQueryParameter("ep", number.toString())
                 .addQueryParameter("category", category)
+                .addQueryParameter("server", "Orange")
                 .build()
         val body = client.get(url).use { it.body.string() }
         val root = body.parseAs<JsonElement>()
