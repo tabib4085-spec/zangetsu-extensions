@@ -214,6 +214,8 @@ abstract class Anv :
                         videoTitle = "${category.uppercase()} - $label",
                         headers = streamHeaders,
                         subtitleTracks = subtitles,
+                        mpvArgs = STREAM_MPV_ARGS,
+                        ffmpegStreamArgs = STREAM_FFMPEG_ARGS,
                     )
             }
         }
@@ -329,6 +331,8 @@ abstract class Anv :
                         videoTitle = "$variantId - $label Auto",
                         headers = streamHeaders,
                         subtitleTracks = tracks,
+                        mpvArgs = STREAM_MPV_ARGS,
+                        ffmpegStreamArgs = STREAM_FFMPEG_ARGS,
                     )
             }
         }
@@ -360,10 +364,15 @@ abstract class Anv :
         var pendingQuality: String? = null
         for (line in lines) {
             if (line.startsWith("#EXT-X-STREAM-INF")) {
+                // NAME carries the real label (the 480p rendition's
+                // RESOLUTION wrongly says 640x360); fall back to height.
+                val name =
+                    Regex("""NAME="(\d+p)"""")
+                        .find(line)?.groupValues?.get(1)
                 val height =
                     Regex("""RESOLUTION=\d+x(\d+)""")
                         .find(line)?.groupValues?.get(1)
-                pendingQuality = height?.let { "${it}p" }
+                pendingQuality = name ?: height?.let { "${it}p" }
             } else if (!line.startsWith("#") && pendingQuality != null) {
                 val variantUrl =
                     when {
@@ -377,6 +386,8 @@ abstract class Anv :
                         videoTitle = "${master.videoTitle} $pendingQuality",
                         headers = headers,
                         subtitleTracks = master.subtitleTracks,
+                        mpvArgs = STREAM_MPV_ARGS,
+                        ffmpegStreamArgs = STREAM_FFMPEG_ARGS,
                     )
                 pendingQuality = null
             }
@@ -515,10 +526,7 @@ abstract class Anv :
                 if (subtitle == "Any") {
                     video
                 } else {
-                    Video(
-                        videoUrl = video.videoUrl,
-                        videoTitle = video.videoTitle,
-                        headers = video.headers,
+                    video.copy(
                         subtitleTracks =
                         video.subtitleTracks.sortedByDescending {
                             it.lang.contains(subtitle, ignoreCase = true)
@@ -647,6 +655,24 @@ abstract class Anv :
         private const val PREF_SERVER_KEY = "pref_preferred_server"
         private const val PREF_QUALITY_KEY = "pref_preferred_quality"
         private const val PREF_SUBTITLE_KEY = "pref_preferred_subtitle"
+        /**
+         * anv.to disguises HLS segments as image/text files (file.png,
+         * file.jpg, file.html, ...; Orange is all .png). ffmpeg's HLS
+         * demuxer rejects those extensions, so mpv reports "Source has
+         * no video" even though the segments are real MPEG-TS. Verified
+         * 2026-12-17 with ffprobe: without these options the playlist
+         * fails, with them h264+aac tracks appear.
+         */
+        private val STREAM_MPV_ARGS =
+            listOf(
+                "demuxer-lavf-o" to
+                    "extension_picky=0,allowed_segment_extensions=ALL",
+            )
+        private val STREAM_FFMPEG_ARGS =
+            listOf(
+                "extension_picky" to "0",
+                "allowed_segment_extensions" to "ALL",
+            )
         private val EPISODE_SUFFIX_REGEX = Regex("""^(.+)-episode-(\d+)$""")
         private val LABEL_KEYS =
             listOf(
