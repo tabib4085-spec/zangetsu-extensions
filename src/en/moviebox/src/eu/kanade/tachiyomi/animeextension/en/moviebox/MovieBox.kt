@@ -1,5 +1,8 @@
 package eu.kanade.tachiyomi.animeextension.en.moviebox
 
+import androidx.preference.ListPreference
+import androidx.preference.PreferenceScreen
+import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
 import eu.kanade.tachiyomi.animesource.model.Hoster
@@ -9,249 +12,190 @@ import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Track
 import eu.kanade.tachiyomi.animesource.model.Video
 import keiyoushi.annotation.Source
+import keiyoushi.network.get
+import keiyoushi.network.post
 import keiyoushi.source.AniSource
 import keiyoushi.source.model.SAnimeUpdate
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
+import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.utils.parseAs
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonObject
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
-import java.io.IOException
 
 /**
- * MovieBox (themoviebox.xyz) - full catalog (anime + movie/TV), FREE content only.
+ * MovieBox (themoviebox.xyz), fresh implementation by us, 2026-12-17.
+ * See NOTES.md. Anime + movie/TV, FREE content only, always.
  *
- * Talks to the same web BFF JSON API the site's web player uses
- * (h5-api.aoneroom.com/wefeed-h5api-bff), as documented by the MIT-licensed
- * faisaljs/Moviebox-API project. Endpoint shapes were adapted from that
- * documentation; this implementation is original. See NOTES.md.
- *
- * Free-only rule: this source only ever offers episodes/sources that the
- * guest (logged-out) response itself marks free. Gating fields honoured:
- * freeNum / free_episodes, limited, vipLocked / vip_locked, maxResolution.
- * There is no login, no premium unlocking and no bypass of any kind here:
- * when the guest response says an episode is not free, it is hidden or
- * refused, full stop.
- *
- * Language dubs are separate subjects upstream ("Title [Hindi]" etc.) and
- * are kept as separate entries, exactly as the site models them.
+ * Talks to the same web BFF JSON API the site's own player uses
+ * (h5-api.aoneroom.com/wefeed-h5api-bff) as an anonymous guest: a
+ * short-lived guest token (~5 min) is harvested from the home call's
+ * x-user header, refreshed proactively, and retried once on auth
+ * failure. No login, no credentials, no premium unlocking: locked
+ * seasons/episodes/streams in the guest response are hidden or
+ * refused at both the episode-list and play layers.
  */
 @Source
-abstract class MovieBox : AniSource() {
+abstract class MovieBox :
+    AniSource(),
+    ConfigurableAnimeSource {
+
+    private val preferences by getPreferencesLazy()
+    private val api = "https://h5-api.aoneroom.com/wefeed-h5api-bff"
+    private val host: String
+        get() = baseUrl.toHttpUrl().host
+
+    @Volatile private var guestToken: String? = null
+    @Volatile private var tokenAtMs: Long = 0
+    @Volatile private var playerDomain: String? = null
+    @Volatile private var playerDomainAtMs: Long = 0
+
     override val supportsLatest = true
 
-    private val apiBase = "https://h5-api.aoneroom.com/wefeed-h5api-bff"
-
-    /** Host value sent to the BFF; follows the selected mirror. */
-    private val host: String
-        get() = runCatching { baseUrl.toHttpUrl().host }.getOrDefault("themoviebox.xyz")
-
-    override fun headersBuilder() = Headers
-        .Builder()
-        .add("Accept", "application/json")
+    override fun headersBuilder() = Headers.Builder()
+        .add("Accept", "application/json, text/plain, */*")
         .add("Accept-Language", "en-US,en;q=0.9")
         .add("Referer", "$baseUrl/")
-        .add("Origin", baseUrl)
-        .add("X-Request-Lang", "en")
 
     // ============================ Guest token =============================
-    // Documented guest flow: a plain GET /home?host=<host> with minimal
-    // headers (User-Agent + Referer only; browser-fingerprint sec-fetch-*
-    // headers reportedly block issuance) returns a guest JWT in the
-    // `x-user` response header (JSON with a `token` field), sometimes also
-    // as a `token=` cookie. The token is then sent as a Bearer token.
-    // Stale tokens yield 401, or 400 with an "invalid token" message;
-    // either way we drop it, re-harvest once and retry once.
-    // UNVERIFIED from Android OkHttp - see NOTES.md.
-
-    @Volatile
-    private var guestToken: String? = null
-
-    @Volatile
-    private var guestTokenAt: Long = 0L
-    private val tokenMutex = Mutex()
-
-    // The guest JWT's `ext` claim is only ~5 minutes after `iat`
-    // (verified 2026-12-17); after that the BFF answers search with
-    // HTTP 400 "invalid token" while catalog calls may still work.
-    // Refresh proactively instead of waiting for the 400.
-    private fun cachedToken(): String? = guestToken?.takeIf { System.currentTimeMillis() - guestTokenAt < TOKEN_TTL_MS }
-
-    private suspend fun token(forceRefresh: Boolean = false): String? {
-        if (!forceRefresh) cachedToken()?.let { return it }
-        return tokenMutex.withLock {
-            if (!forceRefresh) cachedToken()?.let { return@withLock it }
-            val harvested = harvestToken()
-            guestToken = harvested
-            guestTokenAt = System.currentTimeMillis()
-            harvested
+    private fun captureToken(headers: Headers) {
+        val xUser = headers["x-user"] ?: return
+        val token = runCatching {
+            (xUser.parseAs<JsonElement>() as? JsonObject)
+                ?.let { (it["token"] as? JsonPrimitive)?.content }
+        }.getOrNull() ?: Regex(""""token"\s*:\s*"([^"]+)"""")
+            .find(xUser)?.groupValues?.get(1)
+        if (!token.isNullOrBlank()) {
+            guestToken = token
+            tokenAtMs = System.currentTimeMillis()
         }
     }
 
-    private suspend fun harvestToken(): String? = withContext(Dispatchers.IO) {
-        val builder =
-            Request
-                .Builder()
-                .url("$apiBase/home?host=$host&_t=${System.currentTimeMillis()}")
-                .header("Referer", "$baseUrl/")
-                .header("Cache-Control", "no-cache")
-        headers["User-Agent"]?.let { builder.header("User-Agent", it) }
-        runCatching {
-            client.newCall(builder.build()).execute().use { response ->
-                if (!response.isSuccessful) return@use null
-                response.header("x-user")?.let { xUser ->
-                    runCatching {
-                        Json.parseToJsonElement(xUser).jsonObject.str("token")
-                    }.getOrNull()?.let { return@use it }
-                }
-                response
-                    .headers("Set-Cookie")
-                    .firstNotNullOfOrNull { cookie ->
-                        Regex("""(?:^|;\s*)token=([^;]+)""").find(cookie)?.groupValues?.get(1)
-                    }
+    private suspend fun harvestToken() {
+        // Minimal headers: browser fingerprint headers and stale cookies
+        // are known to suppress guest-token issuance.
+        val headers = Headers.Builder()
+            .add("Referer", "$baseUrl/")
+            .build()
+        client.get("$api/home?host=$host", headers, ensureSuccess = false)
+            .use { captureToken(it.headers) }
+    }
+
+    private suspend fun token(force: Boolean = false): String? {
+        val stale = System.currentTimeMillis() - tokenAtMs > 240_000
+        if (force || guestToken == null || stale) harvestToken()
+        return guestToken
+    }
+
+    private suspend fun apiGet(path: String, referer: String = "$baseUrl/"): JsonObject {
+        suspend fun attempt(forceToken: Boolean): Pair<Int, JsonObject?> {
+            val headers = Headers.Builder()
+                .add("Accept", "application/json")
+                .add("Referer", referer)
+                .apply { token(forceToken)?.let { add("Authorization", "Bearer $it") } }
+                .build()
+            return client.get("$api$path", headers, ensureSuccess = false).use { r ->
+                captureToken(r.headers)
+                val body = r.body.string()
+                r.code to runCatching { body.parseAs<JsonElement>() as? JsonObject }
+                    .getOrNull()
             }
-        }.getOrNull()
-    }
-
-    /** Capture a rotated guest token if the BFF sends one back. */
-    private fun captureRotatedToken(response: Response) {
-        val xUser = response.header("x-user") ?: return
-        runCatching {
-            Json.parseToJsonElement(xUser).jsonObject.str("token")
-        }.getOrNull()?.let { guestToken = it }
-    }
-
-    // ============================== BFF calls =============================
-
-    private data class RawResponse(
-        val code: Int,
-        val body: String,
-    )
-
-    private suspend fun rawCall(request: Request): RawResponse = withContext(Dispatchers.IO) {
-        client.newCall(request).execute().use { response ->
-            captureRotatedToken(response)
-            RawResponse(response.code, response.body?.string().orEmpty())
         }
-    }
-
-    private fun isAuthFailure(raw: RawResponse): Boolean = raw.code == 401 || (raw.code == 400 && raw.body.contains("invalid token", ignoreCase = true))
-
-    /**
-     * One BFF request with guest auth. [path] is relative to [apiBase] and
-     * may already carry a query string; the `host` param is appended.
-     * Returns the parsed root object; payload lives under `data`.
-     */
-    private suspend fun bff(
-        path: String,
-        postBody: String? = null,
-    ): JsonObject {
-        suspend fun attempt(bearer: String?): RawResponse {
-            val separator = if ('?' in path) '&' else '?'
-            val builder =
-                Request
-                    .Builder()
-                    .url("$apiBase$path${separator}host=$host")
-                    .headers(headers)
-            if (!bearer.isNullOrBlank()) builder.header("Authorization", "Bearer $bearer")
-            if (postBody != null) {
-                builder.post(postBody.toRequestBody("application/json".toMediaType()))
-            }
-            return rawCall(builder.build())
-        }
-
-        var raw = attempt(token())
-        var retries = 0
-        while (isAuthFailure(raw) && retries < 3) {
+        var (code, root) = attempt(false)
+        if (code == 401 || code == 400) {
             guestToken = null
-            guestTokenAt = 0L
-            raw = attempt(token(forceRefresh = true))
-            retries++
+            val retry = attempt(true)
+            code = retry.first
+            root = retry.second
         }
-        if (raw.code == 429) throw IOException("MovieBox rate limit (429), try again later")
-        if (raw.code !in 200..299) throw IOException("MovieBox API HTTP ${raw.code}")
-        return runCatching { Json.parseToJsonElement(raw.body).jsonObject }
-            .getOrElse { throw IOException("MovieBox API returned non-JSON") }
+        if (code == 429) throw Exception("MovieBox rate limited us; try again shortly.")
+        return root ?: throw Exception("MovieBox API error (HTTP $code)")
     }
 
-    private fun JsonObject.data(): JsonElement? = this["data"]
+    private suspend fun apiPost(path: String, json: String): JsonObject {
+        val headers = Headers.Builder()
+            .add("Accept", "application/json")
+            .add("Content-Type", "application/json")
+            .add("Referer", "$baseUrl/")
+            .apply { token()?.let { add("Authorization", "Bearer $it") } }
+            .build()
+        return client.post(
+            "$api$path",
+            headers,
+            json.toRequestBody("application/json".toMediaType()),
+            ensureSuccess = false,
+        ).use { r ->
+            captureToken(r.headers)
+            r.body.string().parseAs<JsonElement>() as? JsonObject
+                ?: throw Exception("MovieBox API error (HTTP ${r.code})")
+        }
+    }
 
-    // ============================== Popular ===============================
-    // Home operating list: BANNER rows (banner.items[].subject) and
-    // SUBJECTS_MOVIE / SUBJECTS_TV / SUBJECTS_ANIMATION rows (subjects[]).
-    // Flattened + deduped by subjectId, sliced locally for paging.
+    private fun JsonObject.obj(key: String): JsonObject? = this[key] as? JsonObject
+    private fun JsonObject.arr(key: String): JsonArray =
+        (this[key] as? JsonArray) ?: JsonArray(emptyList())
+    private fun JsonObject.str(vararg keys: String): String? =
+        keys.firstNotNullOfOrNull {
+            (this[it] as? JsonPrimitive)?.content
+                ?.takeIf { s -> s.isNotBlank() && s != "null" }
+        }
+    private fun JsonObject.int(vararg keys: String): Int? =
+        str(*keys)?.toDoubleOrNull()?.toInt()
+    private fun JsonObject.bool(vararg keys: String): Boolean =
+        str(*keys)?.lowercase() in setOf("true", "1")
 
+    private fun subjectToAnime(s: JsonObject): SAnime? {
+        val path = s.str("detailPath") ?: return null
+        val name = s.str("title") ?: return null
+        return SAnime.create().apply {
+            url = path
+            title = name
+            thumbnail_url = s.obj("cover")?.str("url") ?: s.str("cover", "image")
+            description = s.str("description", "intro", "synopsis")
+            genre = s.str("genre", "genres")
+        }
+    }
+
+    // ============================== Catalog ===============================
     override suspend fun getPopularAnime(page: Int): AnimesPage {
-        val items = homeItems()
-        val from = (page - 1) * PAGE_SIZE
-        if (from >= items.size) return AnimesPage(emptyList(), false)
-        val slice = items.subList(from, minOf(from + PAGE_SIZE, items.size))
-        return AnimesPage(slice, from + PAGE_SIZE < items.size)
-    }
-
-    private suspend fun homeItems(): List<SAnime> {
-        val root = bff("/home")
-        val operating = root.data()?.obj()?.arr("operatingList") ?: return emptyList()
+        val data = apiGet("/home?host=$host").obj("data") ?: return AnimesPage(emptyList(), false)
         val seen = mutableSetOf<String>()
-        val out = mutableListOf<SAnime>()
-        for (opElement in operating) {
-            val op = opElement.obj() ?: continue
-            when (op.str("type")) {
-                "BANNER" -> {
-                    op.obj("banner")?.arr("items")?.forEach { itemElement ->
-                        val item = itemElement.obj() ?: return@forEach
-                        val subject = item.obj("subject") ?: return@forEach
-                        subject
-                            .toSAnime(
-                                fallbackTitle = item.str("title"),
-                                fallbackCover = item.obj("image")?.str("url"),
-                                fallbackPath = item.str("detailPath"),
-                            )?.let { if (seen.add(it.url)) out.add(it) }
-                    }
-                }
-                "SUBJECTS_MOVIE", "SUBJECTS_TV", "SUBJECTS_ANIMATION" -> {
-                    op.arr("subjects")?.forEach { subjectElement ->
-                        subjectElement.obj()?.toSAnime()?.let {
-                            if (seen.add(it.url)) out.add(it)
-                        }
-                    }
-                }
+        val all = mutableListOf<SAnime>()
+        for (rowEl in data.arr("operatingList")) {
+            val row = rowEl as? JsonObject ?: continue
+            val subjects = mutableListOf<JsonObject>()
+            row.obj("banner")?.arr("items")?.forEach { item ->
+                ((item as? JsonObject)?.obj("subject"))?.let(subjects::add)
+            }
+            row.arr("subjects").forEach { (it as? JsonObject)?.let(subjects::add) }
+            for (s in subjects) {
+                val anime = subjectToAnime(s) ?: continue
+                if (seen.add(anime.url)) all += anime
             }
         }
-        return out
+        val perPage = 24
+        val slice = all.drop((page - 1) * perPage).take(perPage)
+        return AnimesPage(slice, page * perPage < all.size)
     }
-
-    // =============================== Latest ===============================
-    // /subject/trending?page&perPage is documented by public wrappers but
-    // less firmly than home/search; fall back to the home feed on failure.
 
     override suspend fun getLatestUpdates(page: Int): AnimesPage {
-        val trending =
-            runCatching {
-                val root = bff("/subject/trending?page=$page&perPage=$PAGE_SIZE")
-                parseSubjectList(root)
-            }.getOrNull()
-        if (!trending.isNullOrEmpty()) {
-            return AnimesPage(trending, trending.size >= PAGE_SIZE)
-        }
+        val trending = runCatching {
+            val data = apiGet(
+                "/subject/trending?host=$host&page=$page&perPage=24",
+            ).obj("data")
+            val items = (data?.arr("items")?.takeIf { it.isNotEmpty() }
+                ?: data?.arr("list")).orEmpty()
+            items.mapNotNull { (it as? JsonObject)?.let(::subjectToAnime) }
+        }.getOrNull()
+        if (!trending.isNullOrEmpty()) return AnimesPage(trending, true)
         return getPopularAnime(page)
     }
 
-    // =============================== Search ===============================
+    override fun getFilterList(): AnimeFilterList = AnimeFilterList()
 
     override suspend fun getSearchAnime(
         page: Int,
@@ -259,52 +203,23 @@ abstract class MovieBox : AniSource() {
         filters: AnimeFilterList,
     ): AnimesPage {
         if (query.isBlank()) return getPopularAnime(page)
-        val keyword = query.replace("\\", "\\\\").replace("\"", "\\\"")
-        val root =
-            bff(
-                "/subject/search",
-                postBody = """{"keyword":"$keyword","page":$page,"perPage":$PAGE_SIZE}""",
-            )
-        val items = parseSubjectList(root)
-        val pager = root.data()?.obj()?.obj("pager")
-        val total = pager?.int("totalCount") ?: root.data()?.obj()?.int("total")
-        val hasNext =
-            when {
-                total != null -> page * PAGE_SIZE < total
-                else -> items.size >= PAGE_SIZE
-            }
-        return AnimesPage(items, hasNext)
+        val escaped = query.trim().replace("\\", "\\\\").replace("\"", "\\\"")
+        val data = apiPost(
+            "/subject/search?host=$host",
+            """{"keyword":"$escaped","page":$page,"perPage":24}""",
+        ).obj("data")
+        val items = (data?.arr("items")?.takeIf { it.isNotEmpty() }
+            ?: data?.arr("list")).orEmpty()
+        val total = data?.obj("pager")?.int("totalCount") ?: 0
+        return AnimesPage(
+            items.mapNotNull { (it as? JsonObject)?.let(::subjectToAnime) },
+            page * 24 < total,
+        )
     }
 
-    /** Search/trending payload: data.items[] (or data.list[]) of subjects. */
-    private fun parseSubjectList(root: JsonObject): List<SAnime> {
-        val data = root.data()?.obj() ?: return emptyList()
-        val raw = data.arr("items") ?: data.arr("list") ?: return emptyList()
-        return raw.mapNotNull { it.obj()?.toSAnime() }
-    }
-
-    private fun JsonObject.toSAnime(
-        fallbackTitle: String? = null,
-        fallbackCover: String? = null,
-        fallbackPath: String? = null,
-    ): SAnime? {
-        val detailPath = str("detailPath") ?: fallbackPath ?: return null
-        val title = str("title") ?: fallbackTitle ?: return null
-        return SAnime.create().apply {
-            url = detailPath
-            this.title = title
-            thumbnail_url = obj("cover")?.str("url") ?: fallbackCover
-        }
-    }
-
-    // ========================= Details + episodes =========================
-
-    override fun getAnimeUrl(anime: SAnime): String = "$baseUrl/detail/${anime.url}"
-
-    override fun getEpisodeUrl(episode: SEpisode): String {
-        val parts = episode.url.split("|")
-        return if (parts.size == 4) "$baseUrl/detail/${parts[0]}" else baseUrl
-    }
+    // ============================== Details ===============================
+    override fun getAnimeUrl(anime: SAnime): String =
+        "$baseUrl/movies/${anime.url}"
 
     override suspend fun fetchAnimeUpdate(
         anime: SAnime,
@@ -313,423 +228,223 @@ abstract class MovieBox : AniSource() {
         fetchEpisodes: Boolean,
     ): SAnimeUpdate {
         if (!fetchDetails && !fetchEpisodes) return SAnimeUpdate(anime, episodes)
-        val detail = fetchDetail(anime.url)
-        return SAnimeUpdate(
-            anime = if (fetchDetails) detail.toSAnime(anime.url) else anime,
-            episodes = if (fetchEpisodes) detail.toEpisodes(anime.url) else episodes,
-        )
-    }
+        val data = apiGet("/detail?host=$host&detailPath=${anime.url}")
+            .obj("data") ?: throw Exception("No details returned")
+        val subject = data.obj("subject") ?: JsonObject(emptyMap())
+        val subjectId = subject.str("subjectId") ?: ""
+        val seasons = data.obj("resource")?.arr("seasons").orEmpty()
+            .mapNotNull { it as? JsonObject }
 
-    private class Detail(
-        val subject: JsonObject,
-        val seasons: List<JsonObject>,
-        val stars: List<String>,
-    )
-
-    private suspend fun fetchDetail(detailPath: String): Detail {
-        val root = bff("/detail?detailPath=$detailPath")
-        val data = root.data()?.obj() ?: throw IOException("MovieBox detail empty")
-        val subject = data.obj("subject") ?: throw IOException("MovieBox detail has no subject")
-        val seasons =
-            data
-                .obj("resource")
-                ?.arr("seasons")
-                ?.mapNotNull { it.obj() }
-                ?: emptyList()
-        val stars =
-            data.arr("stars")?.mapNotNull { star ->
-                star.obj()?.let { it.str("name") ?: it.str("starName") }
-                    ?: (star as? JsonPrimitive)?.contentOrNull
-            } ?: emptyList()
-        return Detail(subject, seasons, stars)
-    }
-
-    private fun Detail.toSAnime(detailPath: String): SAnime {
-        val s = subject
-        val lockedNote = lockedEpisodesNote()
-        return SAnime.create().apply {
-            url = s.str("detailPath") ?: detailPath
-            title = s.str("title") ?: "Unknown"
-            thumbnail_url = s.obj("cover")?.str("url")
-            author = stars.takeIf { it.isNotEmpty() }?.joinToString()
-            genre =
-                listOfNotNull(
-                    s.str("genre") ?: s
-                        .arr("genres")
-                        ?.mapNotNull {
-                            it.obj()?.str("name") ?: (it as? JsonPrimitive)?.contentOrNull
-                        }?.joinToString(),
-                    s.str("countryName") ?: s.str("country"),
-                    s.str("language"),
-                ).filter { it.isNotBlank() }.joinToString().ifBlank { null }
-            status = if (seasons.isEmpty()) SAnime.COMPLETED else SAnime.UNKNOWN
-            description =
-                buildString {
-                    val meta =
-                        listOfNotNull(
-                            s.str("releaseDate")?.take(4)?.let { "Year: $it" },
-                            s.str("imdbRatingValue")?.let { "IMDb: $it" },
-                            s.str("corner")?.let { "Badge: $it" },
-                            when (s.int("subjectType")) {
-                                1 -> "Type: Movie"
-                                2 -> "Type: Series"
-                                else -> null
-                            },
-                        )
-                    if (meta.isNotEmpty()) append(meta.joinToString("  •  "), "\n\n")
-                    append(
-                        s.str("description") ?: s.str("intro") ?: s.str("synopsis") ?: "",
-                    )
-                    if (lockedNote != null) append("\n\n", lockedNote)
-                }.trim().ifBlank { null }
-        }
-    }
-
-    /**
-     * Free-episode cap for a season, when the guest detail response states
-     * one. Keys seen in public docs: freeNum (also free_episodes / free_num
-     * in wrapper shapes). Null = not stated; the play-time gate still applies.
-     */
-    private fun JsonObject.freeCap(): Int? = int("freeNum") ?: int("free_num") ?: int("freeEpisodes") ?: int("free_episodes")
-
-    private fun JsonObject.isVipLocked(): Boolean = bool("vipLocked") == true || bool("vip_locked") == true || bool("locked") == true
-
-    private fun Detail.lockedEpisodesNote(): String? {
-        var locked = 0
-        for (season in seasons) {
-            val total = season.episodeNumbers().size
-            val cap = season.freeCap()
-            when {
-                season.isVipLocked() -> locked += total
-                cap != null && cap < total -> locked += total - cap.coerceAtLeast(0)
-            }
-        }
-        return if (locked > 0) {
-            "Free only: $locked episode(s) are not free for guests and are hidden."
-        } else {
-            null
-        }
-    }
-
-    /** Episode numbers in a season: allEp list when present, else 1..maxEp. */
-    private fun JsonObject.episodeNumbers(): List<Int> {
-        val allEp = arr("allEp") ?: arr("episodes") ?: arr("episodeList")
-        if (allEp != null) {
-            val numbers =
-                allEp.mapNotNull { element ->
-                    element.obj()?.let { it.int("ep") ?: it.int("episode") ?: it.int("number") }
-                        ?: (element as? JsonPrimitive)?.intOrNull
-                        ?: (element as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
-                }
-            if (numbers.isNotEmpty()) return numbers.distinct().sorted()
-        }
-        val maxEp = int("maxEp") ?: int("episodeCount") ?: int("totalEpisodes") ?: 0
-        return if (maxEp > 0) (1..maxEp).toList() else emptyList()
-    }
-
-    private fun Detail.toEpisodes(detailPath: String): List<SEpisode> {
-        val subjectId =
-            subject.str("subjectId")
-                ?: subject.int("subjectId")?.toString()
-                ?: throw IOException("MovieBox detail has no subjectId")
-        val path = subject.str("detailPath") ?: detailPath
-
-        // Movie (no seasons, or subjectType 1): single episode, se=0 ep=0.
-        // A subject/season the guest response marks VIP-locked yields no
-        // episodes at all - free only, never an unlock attempt.
-        if (seasons.isEmpty() || subject.int("subjectType") == 1) {
-            if (subject.isVipLocked()) return emptyList()
-            return listOf(
-                SEpisode.create().apply {
-                    url = "$path|$subjectId|0|0"
+        var hiddenLocked = 0
+        val eps = mutableListOf<SEpisode>()
+        if (fetchEpisodes) {
+            if (seasons.isEmpty() || subject.int("subjectType") == 1) {
+                eps += SEpisode.create().apply {
+                    url = "${anime.url}|$subjectId|0|0"
                     name = "Movie"
                     episode_number = 1f
-                },
-            )
-        }
-
-        // Series/anime: seasons flattened, season kept in the name.
-        // Only episodes inside the guest free cap are listed.
-        val episodes = mutableListOf<SEpisode>()
-        var flatNumber = 0
-        for (season in seasons.sortedBy { it.int("se") ?: it.int("season") ?: 0 }) {
-            val se = season.int("se") ?: season.int("season") ?: continue
-            if (season.isVipLocked()) continue
-            val cap = season.freeCap()
-            for (ep in season.episodeNumbers()) {
-                if (cap != null && ep > cap) continue
-                flatNumber++
-                episodes.add(
-                    SEpisode.create().apply {
-                        url = "$path|$subjectId|$se|$ep"
-                        name = "Season $se Episode $ep"
-                        episode_number = flatNumber.toFloat()
-                    },
-                )
+                }
+            } else {
+                var flat = 0
+                for (season in seasons) {
+                    val se = season.int("se", "season") ?: 1
+                    if (season.bool("vipLocked", "vip_locked", "locked")) {
+                        hiddenLocked += season.int("maxEp") ?: 0
+                        continue
+                    }
+                    val cap = season.int(
+                        "freeNum", "free_num", "freeEpisodes", "free_episodes",
+                    )
+                    val numbers = episodeNumbers(season)
+                    for (ep in numbers) {
+                        if (cap != null && ep > cap) {
+                            hiddenLocked++
+                            continue
+                        }
+                        flat++
+                        eps += SEpisode.create().apply {
+                            url = "${anime.url}|$subjectId|$se|$ep"
+                            name = "Season $se Episode $ep"
+                            episode_number = flat.toFloat()
+                        }
+                    }
+                }
+                eps.sortByDescending { it.episode_number }
             }
         }
-        return episodes.reversed()
+
+        val updated = if (fetchDetails) {
+            subjectToAnime(subject)?.apply {
+                url = anime.url
+                val note = if (hiddenLocked > 0) {
+                    "\n\nFree only: $hiddenLocked episode(s) are not free " +
+                        "for guests and are hidden."
+                } else {
+                    ""
+                }
+                description = (description.orEmpty() + note).trim()
+                    .takeIf { it.isNotBlank() }
+            } ?: anime
+        } else {
+            anime
+        }
+        return SAnimeUpdate(updated, if (fetchEpisodes) eps else episodes)
     }
 
-    // ============================ Video links =============================
-    // GET /subject/play?subjectId&se&ep&detailPath with a player-domain
-    // Referer. Player domain comes from /media-player/get-domain (rotates,
-    // cached 5 min, refreshed once on failure). Response data carries
-    // hasResource, streams[] (MP4 per resolution), hls[], dash[],
-    // freeNum and limited.
-    //
-    // FREE-ONLY GATE (play time, defence in depth on top of episode
-    // capping): refuse when the guest response marks this episode beyond
-    // freeNum, VIP-locked, or limited with no resource; cap offered
-    // resolutions at maxResolution when stated. Sources are only ever
-    // what the guest response returned - nothing is unlocked or guessed.
-
-    @Volatile
-    private var playerDomain: String? = null
-
-    @Volatile
-    private var playerDomainExpiry: Long = 0L
-
-    private suspend fun playerDomain(forceRefresh: Boolean = false): String {
-        val cached = playerDomain
-        if (!forceRefresh && cached != null && System.currentTimeMillis() < playerDomainExpiry) {
-            return cached
+    private fun episodeNumbers(season: JsonObject): List<Int> {
+        for (key in listOf("allEp", "episodes", "episodeList")) {
+            val arr = season.arr(key)
+            if (arr.isNotEmpty()) {
+                return arr.mapNotNull { el ->
+                    when (el) {
+                        is JsonPrimitive -> el.content.toIntOrNull()
+                        is JsonObject -> el.int("ep", "episode", "number")
+                        else -> null
+                    }
+                }.sorted()
+            }
         }
-        val domain =
-            runCatching {
-                val root = bff("/media-player/get-domain")
-                (root.data() as? JsonPrimitive)?.contentOrNull
-                    ?: root.data()?.obj()?.str("domain")
-            }.getOrNull()?.trimEnd('/') ?: baseUrl
-        playerDomain = domain
-        playerDomainExpiry = System.currentTimeMillis() + 5 * 60 * 1000L
-        return domain
+        val max = season.int("maxEp") ?: return emptyList()
+        return (1..max).toList()
     }
 
-    private fun playerReferer(
-        domain: String,
-        detailPath: String,
-        subjectId: String,
-        se: Int,
-        ep: Int,
-    ): String = "$domain/spa/videoPlayPage/movies/$detailPath" +
-        "?id=$subjectId&type=/movie/detail&detailSe=$se&detailEp=$ep&lang=en"
+    override fun getEpisodeUrl(episode: SEpisode): String {
+        val path = episode.url.split("|").firstOrNull()
+        return if (path != null) "$baseUrl/movies/$path" else super.getEpisodeUrl(episode)
+    }
 
-    private suspend fun play(
-        detailPath: String,
-        subjectId: String,
-        se: Int,
-        ep: Int,
-    ): Pair<JsonObject, String> {
-        suspend fun attempt(
-            domain: String,
-            bearer: String?,
-        ): RawResponse {
-            val referer = playerReferer(domain, detailPath, subjectId, se, ep)
-            val builder =
-                Request
-                    .Builder()
-                    .url(
-                        "$apiBase/subject/play?subjectId=$subjectId&se=$se&ep=$ep" +
-                            "&detailPath=$detailPath&host=$host",
-                    ).header("Referer", referer)
-                    .header("Accept", "application/json")
-            headers["User-Agent"]?.let { builder.header("User-Agent", it) }
-            if (!bearer.isNullOrBlank()) builder.header("Authorization", "Bearer $bearer")
-            return rawCall(builder.build())
-        }
-
-        var domain = playerDomain()
-        var raw = attempt(domain, token())
-        if (isAuthFailure(raw)) {
-            guestToken = null
-            raw = attempt(domain, token(forceRefresh = true))
-        }
-        if (raw.code !in 200..299) {
-            // Player domain rotates; refresh it once before giving up.
-            domain = playerDomain(forceRefresh = true)
-            raw = attempt(domain, token())
-        }
-        if (raw.code == 429) throw IOException("MovieBox rate limit (429), try again later")
-        if (raw.code !in 200..299) throw IOException("MovieBox play HTTP ${raw.code}")
-        val root =
-            runCatching { Json.parseToJsonElement(raw.body).jsonObject }
-                .getOrElse { throw IOException("MovieBox play returned non-JSON") }
-        val data = root.data()?.obj() ?: throw IOException("MovieBox play empty")
-        return data to playerReferer(domain, detailPath, subjectId, se, ep)
+    // ============================== Streams ===============================
+    private suspend fun playerDomain(): String {
+        val fresh = System.currentTimeMillis() - playerDomainAtMs < 300_000
+        if (playerDomain != null && fresh) return playerDomain!!
+        val domain = runCatching {
+            val data = apiGet("/media-player/get-domain?host=$host")["data"]
+            (data as? JsonPrimitive)?.content
+                ?: (data as? JsonObject)?.str("domain", "url")
+        }.getOrNull()
+        playerDomain = domain?.trimEnd('/') ?: baseUrl
+        playerDomainAtMs = System.currentTimeMillis()
+        return playerDomain!!
     }
 
     override suspend fun fetchHosterList(episode: SEpisode): List<Hoster> {
         val parts = episode.url.split("|")
-        require(parts.size == 4) { "Bad MovieBox episode url" }
-        val (detailPath, subjectId) = parts[0] to parts[1]
-        val se = parts[2].toIntOrNull() ?: 0
-        val ep = parts[3].toIntOrNull() ?: 0
+        if (parts.size < 4) throw Exception("Unrecognised episode url: ${episode.url}")
+        val (detailPath, subjectId, se, ep) =
+            listOf(parts[0], parts[1], parts[2], parts[3])
+        val epNum = ep.toIntOrNull() ?: 0
 
-        val (data, referer) = play(detailPath, subjectId, se, ep)
+        val domain = playerDomain()
+        val referer = "$domain/spa/videoPlayPage/movies/$detailPath" +
+            "?id=$subjectId&type=/movie/detail&detailSe=$se&detailEp=$ep&lang=en"
+        val data = apiGet(
+            "/subject/play?host=$host&subjectId=$subjectId&se=$se&ep=$ep" +
+                "&detailPath=$detailPath",
+            referer,
+        ).obj("data") ?: throw Exception("No play data returned")
 
-        // ---- free-only gate ----
-        if (data.isVipLocked()) {
-            throw IOException("Not free for guests (VIP-locked), hidden by free-only rule")
+        // Free-only gate, defence in depth.
+        if (data.bool("vipLocked", "vip_locked", "locked")) {
+            throw Exception("This episode is premium-only and is not shown.")
         }
-        val freeNum = data.freeCap()
-        if (freeNum != null && ep > freeNum) {
-            throw IOException("Episode $ep is beyond the free episodes ($freeNum) for guests")
+        val freeNum = data.int("freeNum", "free_num")
+        if (freeNum != null && epNum > freeNum) {
+            throw Exception("This episode is beyond the free guest limit.")
         }
-        val hasResource = data.bool("hasResource") == true
-        val limited = data.bool("limited") == true
-        if (!hasResource) {
-            throw IOException(
-                if (limited) {
-                    "Limited free: no guest stream for this episode"
+        if (!data.bool("hasResource")) {
+            throw Exception(
+                if (data.bool("limited")) {
+                    "Limited-free content is not available to guests right now."
                 } else {
-                    "No guest stream for this episode"
+                    "No free stream available for this episode."
                 },
             )
         }
-        val maxResolution =
-            data.int("maxResolution")
-                ?: data.str("maxResolution")?.filter { it.isDigit() }?.toIntOrNull()
+        val maxRes = data.int("maxResolution")
+        val limited = data.bool("limited")
+        val headers = Headers.Builder()
+            .add("Referer", "$domain/")
+            .add("Origin", domain)
+            .build()
 
-        val videoHeaders =
-            Headers
-                .Builder()
-                .add("Referer", referer)
-                .apply { headers["User-Agent"]?.let { add("User-Agent", it) } }
-                .build()
-
-        val subtitles = fetchCaptions(detailPath, subjectId, data)
-
+        val tracks = captions(data, subjectId, detailPath)
         val videos = mutableListOf<Video>()
-
-        // MP4 sources, one per resolution.
-        data.arr("streams")?.forEach { element ->
-            val stream = element.obj() ?: return@forEach
-            if (stream.isVipLocked()) return@forEach
-            val url = stream.str("url") ?: return@forEach
-            val resolution =
-                stream.int("resolutions")
-                    ?: stream.str("resolutions")?.filter { it.isDigit() }?.toIntOrNull()
-            if (maxResolution != null && resolution != null && resolution > maxResolution) {
-                return@forEach
-            }
-            val format = stream.str("format") ?: "MP4"
-            val codec = stream.str("codecName")
-            videos.add(
-                Video(
-                    videoUrl = url,
-                    videoTitle =
-                    buildString {
-                        append("MovieBox ", format)
-                        resolution?.let { append(" ", it, "p") }
-                        codec?.let { append(" (", it, ")") }
-                        if (limited) append(" - Limited Free")
-                    },
-                    resolution = resolution,
-                    headers = videoHeaders,
-                    subtitleTracks = subtitles,
-                ),
+        fun addStream(url: String?, label: String, res: Int?) {
+            if (url.isNullOrBlank()) return
+            if (maxRes != null && res != null && res > maxRes) return
+            videos += Video(
+                videoUrl = url,
+                videoTitle = label + if (limited) " - Limited Free" else "",
+                headers = headers,
+                subtitleTracks = tracks,
             )
         }
-
-        // HLS / DASH manifests when the guest response includes them.
-        for ((key, label) in listOf("hls" to "HLS", "dash" to "DASH")) {
-            data.arr(key)?.forEach { element ->
-                val entry = element.obj()
-                val url =
-                    entry?.str("url")
-                        ?: (element as? JsonPrimitive)?.contentOrNull
-                        ?: return@forEach
-                if (entry?.isVipLocked() == true) return@forEach
-                val resolution =
-                    entry?.int("resolutions")
-                        ?: entry?.str("resolutions")?.filter { it.isDigit() }?.toIntOrNull()
-                if (maxResolution != null && resolution != null && resolution > maxResolution) {
-                    return@forEach
+        for (el in data.arr("streams")) {
+            val s = el as? JsonObject ?: continue
+            if (s.bool("locked", "vipLocked")) continue
+            val res = s.int("resolutions", "resolution", "quality")
+            val format = s.str("format")?.uppercase() ?: "MP4"
+            addStream(s.str("url"), "$format ${res?.let { "${it}p" } ?: ""}".trim(), res)
+        }
+        for ((key, label) in listOf("hls" to "HLS Auto", "dash" to "DASH Auto")) {
+            for (el in data.arr(key)) {
+                when (el) {
+                    is JsonPrimitive -> addStream(el.content, label, null)
+                    is JsonObject -> if (!el.bool("locked", "vipLocked")) {
+                        addStream(el.str("url"), label, el.int("resolutions", "resolution"))
+                    }
+                    else -> Unit
                 }
-                videos.add(
-                    Video(
-                        videoUrl = url,
-                        videoTitle =
-                        "MovieBox $label" +
-                            (resolution?.let { " ${it}p" } ?: "") +
-                            if (limited) " - Limited Free" else "",
-                        resolution = resolution,
-                        headers = videoHeaders,
-                        subtitleTracks = subtitles,
-                    ),
-                )
             }
         }
+        if (videos.isEmpty()) throw Exception("No free streams in play response.")
 
-        if (videos.isEmpty()) {
-            throw IOException("No free guest sources for this episode")
+        val qualityPref = preferences.getString(PREF_QUALITY, "highest") ?: "highest"
+        val sorted = videos.sortedByDescending { v ->
+            val res = Regex("""(\d+)p""").find(v.videoTitle)?.groupValues?.get(1)
+                ?.toIntOrNull() ?: 0
+            if (qualityPref == "highest") res else -kotlin.math.abs(
+                res - (qualityPref.removeSuffix("p").toIntOrNull() ?: res),
+            )
         }
-        return videos
-            .sortedByDescending { it.resolution ?: 0 }
-            .toHosterList()
+        return sorted.distinctBy { it.videoTitle to it.videoUrl }.toHosterList()
     }
 
-    /**
-     * Captions: GET /subject/caption?format&id&subjectId&detailPath using
-     * the first stream's id/format; data.captions[] of {lan, url, ...}.
-     * Tracks are handed over as-is (usually SRT). Failure = no subtitles,
-     * never a playback failure.
-     */
-    private suspend fun fetchCaptions(
-        detailPath: String,
-        subjectId: String,
+    private suspend fun captions(
         playData: JsonObject,
-    ): List<Track> = runCatching {
-        val firstStream =
-            playData.arr("streams")?.firstOrNull()?.obj()
-                ?: playData.arr("dash")?.firstOrNull()?.obj()
-                ?: return@runCatching emptyList()
-        val streamId =
-            firstStream.str("id")
-                ?: firstStream.int("id")?.toString()
-                ?: return@runCatching emptyList()
-        val format = firstStream.str("format") ?: "MP4"
-        val root =
-            bff(
-                "/subject/caption?format=$format&id=$streamId" +
+        subjectId: String,
+        detailPath: String,
+    ): List<Track> {
+        val first = playData.arr("streams").firstOrNull() as? JsonObject
+            ?: return emptyList()
+        val format = first.str("format") ?: return emptyList()
+        val id = first.str("id") ?: return emptyList()
+        return runCatching {
+            val data = apiGet(
+                "/subject/caption?host=$host&format=$format&id=$id" +
                     "&subjectId=$subjectId&detailPath=$detailPath",
-            )
-        val data = root.data()
-        val captions =
-            data?.obj()?.arr("captions")
-                ?: (data as? JsonArray)
-                ?: return@runCatching emptyList()
-        captions.mapNotNull { element ->
-            val caption = element.obj() ?: return@mapNotNull null
-            val url = caption.str("url") ?: return@mapNotNull null
-            val lang =
-                caption.str("lanName") ?: caption.str("lan")
-                    ?: caption.str("language") ?: "Unknown"
-            Track(url, lang)
-        }
-    }.getOrDefault(emptyList())
+            ).obj("data")
+            data?.arr("captions").orEmpty().mapNotNull { el ->
+                val c = el as? JsonObject ?: return@mapNotNull null
+                val url = c.str("url") ?: return@mapNotNull null
+                Track(url, c.str("lanName", "lan", "language") ?: "Subtitle")
+            }
+        }.getOrDefault(emptyList())
+    }
 
-    // ============================ JSON helpers ============================
-    // Defensive accessors: the BFF is a private API and field presence
-    // varies by title/mirror, so nothing here assumes a strict schema.
-
-    private fun JsonElement?.obj(): JsonObject? = (this as? JsonObject)
-
-    private fun JsonObject.obj(key: String): JsonObject? = this[key].obj()
-
-    private fun JsonObject.arr(key: String): JsonArray? = this[key] as? JsonArray
-
-    private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
-
-    private fun JsonObject.int(key: String): Int? = (this[key] as? JsonPrimitive)?.let { it.intOrNull ?: it.contentOrNull?.toIntOrNull() }
-
-    private fun JsonObject.bool(key: String): Boolean? = (this[key] as? JsonPrimitive)?.let {
-        it.booleanOrNull ?: it.contentOrNull?.toBooleanStrictOrNull()
+    // ============================== Settings ==============================
+    override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        ListPreference(screen.context).apply {
+            key = PREF_QUALITY
+            title = "Preferred quality"
+            entries = arrayOf("Highest", "1080p", "720p", "480p", "360p")
+            entryValues = arrayOf("highest", "1080p", "720p", "480p", "360p")
+            setDefaultValue("highest")
+            summary = "%s"
+        }.also(screen::addPreference)
     }
 
     companion object {
-        private const val PAGE_SIZE = 24
-        private const val TOKEN_TTL_MS = 240_000L
+        private const val PREF_QUALITY = "moviebox_preferred_quality"
     }
 }

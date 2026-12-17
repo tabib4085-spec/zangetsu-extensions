@@ -1,0 +1,5 @@
+# Modules published from this repo, one <lang>/<name> per line.
+# Old starter modules remain in the tree but are not built/published.
+en/anikoto
+en/anv
+en/moviebox
