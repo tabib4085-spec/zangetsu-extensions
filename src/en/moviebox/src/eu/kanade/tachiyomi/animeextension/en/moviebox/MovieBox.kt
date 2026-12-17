@@ -605,12 +605,12 @@ abstract class MovieBox : AniSource() {
                 Video(
                     videoUrl = url,
                     videoTitle =
-                        buildString {
-                            append("MovieBox ", format)
-                            resolution?.let { append(" ", it, "p") }
-                            codec?.let { append(" (", it, ")") }
-                            if (limited) append(" - Limited Free")
-                        },
+                    buildString {
+                        append("MovieBox ", format)
+                        resolution?.let { append(" ", it, "p") }
+                        codec?.let { append(" (", it, ")") }
+                        if (limited) append(" - Limited Free")
+                    },
                     resolution = resolution,
                     headers = videoHeaders,
                     subtitleTracks = subtitles,
@@ -637,9 +637,9 @@ abstract class MovieBox : AniSource() {
                     Video(
                         videoUrl = url,
                         videoTitle =
-                            "MovieBox $label" +
-                                (resolution?.let { " ${it}p" } ?: "") +
-                                if (limited) " - Limited Free" else "",
+                        "MovieBox $label" +
+                            (resolution?.let { " ${it}p" } ?: "") +
+                            if (limited) " - Limited Free" else "",
                         resolution = resolution,
                         headers = videoHeaders,
                         subtitleTracks = subtitles,

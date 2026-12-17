@@ -127,13 +127,13 @@ abstract class Anv : AniSource() {
         return SAnimeUpdate(
             anime = if (fetchDetails) details.toSAnime(slug) else anime,
             episodes =
-                if (fetchEpisodes) {
-                    details.episodesList
-                        .mapNotNull { it.toSEpisode(slug) }
-                        .sortedByDescending { it.episode_number }
-                } else {
-                    episodes
-                },
+            if (fetchEpisodes) {
+                details.episodesList
+                    .mapNotNull { it.toSEpisode(slug) }
+                    .sortedByDescending { it.episode_number }
+            } else {
+                episodes
+            },
         )
     }
 
